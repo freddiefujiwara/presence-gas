@@ -13,6 +13,11 @@
  * Every request needs the API_TOKEN script property:
  *   Write: POST {"token": "...", "person": "alice", "place": "home", "action": "arrive"}
  *          GET  ?token=...&person=...&place=...&action=arrive
+ *          An optional "timestamp" (ISO 8601 with timezone) records the
+ *          event at that instant instead of now; it must be within the
+ *          retention window and at most a day in the future. Writers
+ *          that derive events from another signal (e.g. a school gate
+ *          mail) use it to backdate the event to when it happened.
  *   Read:  GET  ?token=...&person=alice
  *          -> {"person":"alice","present":true,"place":"home",
  *              "action":"arrive","since":"2026-11-22T05:55:00.000Z","ageSec":123}
@@ -42,7 +47,7 @@ export function doGet(e) {
     return createJsonResponse({ error: 'Unauthorized.' });
   }
   if (params.action) {
-    return createJsonResponse(writeEvent(params.person, params.place, params.action));
+    return createJsonResponse(writeEvent(params.person, params.place, params.action, params.timestamp));
   }
   if (params.events) {
     return createJsonResponse(readEvents(params.person, params.since));
@@ -62,7 +67,7 @@ export function doPost(e) {
     return createJsonResponse({ error: 'Unauthorized.' });
   }
   if (body.action) {
-    return createJsonResponse(writeEvent(body.person, body.place, body.action));
+    return createJsonResponse(writeEvent(body.person, body.place, body.action, body.timestamp));
   }
   return createJsonResponse(readPresence(body.person));
 }
@@ -91,7 +96,20 @@ function isAllowedPerson(person) {
   return allowed.length === 0 || allowed.includes(person);
 }
 
-export function writeEvent(person, place, action) {
+const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
+
+function parseEventTimestamp(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(value)) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  return isNaN(ms) ? null : ms;
+}
+
+export function writeEvent(person, place, action, timestamp) {
   if (!isValidName(person)) {
     return { error: "Parameter 'person' is invalid." };
   }
@@ -105,13 +123,25 @@ export function writeEvent(person, place, action) {
     return { error: "Parameter 'action' must be 'arrive' or 'leave'." };
   }
 
+  let eventMs = Date.now();
+  if (timestamp !== undefined && timestamp !== null && timestamp !== '') {
+    const parsed = parseEventTimestamp(timestamp);
+    if (parsed === null) {
+      return { error: "Parameter 'timestamp' is invalid." };
+    }
+    if (parsed < eventMs - RETENTION_DAYS * 24 * 60 * 60 * 1000 || parsed > eventMs + MAX_FUTURE_MS) {
+      return { error: "Parameter 'timestamp' is out of range." };
+    }
+    eventMs = parsed;
+  }
+
   const sheet = getEventsSheet();
   if (!sheet) {
     return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
   }
 
   const event = {
-    timestamp: new Date().toISOString(),
+    timestamp: new Date(eventMs).toISOString(),
     person: person,
     place: place,
     action: action

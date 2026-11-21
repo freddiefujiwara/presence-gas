@@ -145,6 +145,55 @@ describe('presence-gas', () => {
     expect(lastJson().error).toContain('person');
   });
 
+  it('writes an event at an explicit past timestamp via POST', () => {
+    const past = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    Code.doPost({
+      postData: {
+        contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'leave', timestamp: past })
+      }
+    });
+    const written = lastJson();
+    expect(written.ok).toBe(true);
+    expect(written.event.timestamp).toBe(past);
+    expect(sheet.rows[1][0]).toBe(past);
+    expect(written.current.since).toBe(past);
+    expect(written.current.present).toBe(false);
+  });
+
+  it('accepts an explicit timestamp via GET', () => {
+    const past = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice', place: 'home', action: 'arrive', timestamp: past } });
+    const written = lastJson();
+    expect(written.ok).toBe(true);
+    expect(written.event.timestamp).toBe(past);
+  });
+
+  it('rejects an unparseable or out-of-range timestamp', () => {
+    Code.doPost({
+      postData: {
+        contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive', timestamp: 'yesterday-ish' })
+      }
+    });
+    expect(lastJson().error).toContain('timestamp');
+
+    const tooOld = new Date(Date.now() - 91 * 24 * 60 * 60 * 1000).toISOString();
+    Code.doPost({
+      postData: {
+        contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive', timestamp: tooOld })
+      }
+    });
+    expect(lastJson().error).toContain('timestamp');
+
+    const tooFuture = new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString();
+    Code.doPost({
+      postData: {
+        contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive', timestamp: tooFuture })
+      }
+    });
+    expect(lastJson().error).toContain('timestamp');
+    expect(sheet.rows.length).toBe(0);
+  });
+
   it('lists events in ascending timestamp order', () => {
     sheet.appendRow(['timestamp', 'person', 'place', 'action']);
     sheet.appendRow(['2026-11-21T10:00:00.000Z', 'alice', 'home', 'leave']);
