@@ -11,12 +11,17 @@
  * Rows older than RETENTION_DAYS are pruned on write.
  *
  * Every request needs the API_TOKEN script property:
- *   Write: POST {"token": "...", "person": "freddiefujiwara", "place": "home", "action": "arrive"}
+ *   Write: POST {"token": "...", "person": "alice", "place": "home", "action": "arrive"}
  *          GET  ?token=...&person=...&place=...&action=arrive
- *   Read:  GET  ?token=...&person=freddiefujiwara
- *          -> {"person":"freddiefujiwara","present":true,"place":"home",
+ *   Read:  GET  ?token=...&person=alice
+ *          -> {"person":"alice","present":true,"place":"home",
  *              "action":"arrive","since":"2026-11-22T05:55:00.000Z","ageSec":123}
  *          GET  ?token=... (no person) -> {"persons": { ...latest per person... }}
+ *
+ * The concrete person identifiers are not hardcoded. Set the
+ * ALLOWED_PERSONS script property (comma-separated identifiers) to
+ * restrict which persons are accepted; when unset, any well-formed
+ * identifier is accepted.
  *
  * Run setup() once from the editor: it creates the spreadsheet and
  * generates API_TOKEN, logging both so they can be copied.
@@ -71,9 +76,21 @@ function isValidName(value) {
   return typeof value === 'string' && NAME_PATTERN.test(value);
 }
 
+function isAllowedPerson(person) {
+  const raw = PropertiesService.getScriptProperties().getProperty('ALLOWED_PERSONS');
+  if (!raw) {
+    return true;
+  }
+  const allowed = raw.split(',').map((name) => name.trim()).filter((name) => name);
+  return allowed.length === 0 || allowed.includes(person);
+}
+
 export function writeEvent(person, place, action) {
   if (!isValidName(person)) {
     return { error: "Parameter 'person' is invalid." };
+  }
+  if (!isAllowedPerson(person)) {
+    return { error: "Parameter 'person' is not allowed." };
   }
   if (!isValidName(place)) {
     return { error: "Parameter 'place' is invalid." };
@@ -116,6 +133,9 @@ export function readPresence(person) {
   if (person) {
     if (!isValidName(person)) {
       return { error: "Parameter 'person' is invalid." };
+    }
+    if (!isAllowedPerson(person)) {
+      return { error: "Parameter 'person' is not allowed." };
     }
     return currentFor(rows, person);
   }

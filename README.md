@@ -16,7 +16,7 @@ the `SPREADSHEET_ID` script property) on an `events` sheet:
 
 | timestamp | person | place | action |
 | --- | --- | --- | --- |
-| 2026-11-22T05:55:00.000Z | freddiefujiwara | home | arrive |
+| 2026-11-22T05:55:00.000Z | alice | home | arrive |
 
 Rows older than 90 days are pruned on write.
 
@@ -27,25 +27,27 @@ Every request needs the `API_TOKEN` script property as `token`.
 Write an event:
 
 ```
-POST {"token": "...", "person": "freddiefujiwara", "place": "home", "action": "arrive"}
-GET  ?token=...&person=freddiefujiwara&place=home&action=arrive
+POST {"token": "...", "person": "alice", "place": "home", "action": "arrive"}
+GET  ?token=...&person=alice&place=home&action=arrive
 ```
 
 `action` is `arrive` or `leave`. `person` and `place` are short
 identifiers (`[a-zA-Z0-9_.-]{1,32}`).
 
-Person identifiers follow the same convention as /asset:
-`freddiefujiwara`, `chipop`, `aojiru.pudding`.
+Person identifiers are not hardcoded in this repository. Set the
+`ALLOWED_PERSONS` script property (comma-separated identifiers) in
+each project to restrict which persons are accepted; when the
+property is unset, any well-formed identifier is accepted.
 
 Read the current presence:
 
 ```
-GET ?token=...&person=freddiefujiwara
--> {"person":"freddiefujiwara","present":true,"place":"home","action":"arrive",
+GET ?token=...&person=alice
+-> {"person":"alice","present":true,"place":"home","action":"arrive",
     "since":"2026-11-22T05:55:00.000Z","ageSec":123}
 
 GET ?token=...            (no person: latest presence per person)
--> {"persons": {"freddiefujiwara": {...}, ...}}
+-> {"persons": {"alice": {...}, ...}}
 ```
 
 `present` is true only when the person's latest event is an arrival.
