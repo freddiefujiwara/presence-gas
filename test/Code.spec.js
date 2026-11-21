@@ -66,7 +66,7 @@ describe('presence-gas', () => {
     Code.doGet({ parameter: {} });
     expect(lastJson()).toEqual({ error: 'Unauthorized.' });
 
-    Code.doPost({ postData: { contents: JSON.stringify({ person: 'freddiefujiwara' }) } });
+    Code.doPost({ postData: { contents: JSON.stringify({ person: 'alice' }) } });
     expect(lastJson()).toEqual({ error: 'Unauthorized.' });
   });
 
@@ -74,7 +74,7 @@ describe('presence-gas', () => {
     Code.doPost({
       postData: {
         contents: JSON.stringify({
-          token: 'secret-token', person: 'freddiefujiwara', place: 'home', action: 'arrive'
+          token: 'secret-token', person: 'alice', place: 'home', action: 'arrive'
         })
       }
     });
@@ -84,49 +84,61 @@ describe('presence-gas', () => {
     expect(written.current.place).toBe('home');
     expect(sheet.rows.length).toBe(2); // header + 1 event
 
-    Code.doGet({ parameter: { token: 'secret-token', person: 'freddiefujiwara' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice' } });
     const read = lastJson();
-    expect(read.person).toBe('freddiefujiwara');
+    expect(read.person).toBe('alice');
     expect(read.present).toBe(true);
     expect(read.ageSec).toBeGreaterThanOrEqual(0);
   });
 
   it('marks the person as not present after a leave event', () => {
-    Code.doGet({ parameter: { token: 'secret-token', person: 'freddiefujiwara', place: 'home', action: 'arrive' } });
-    Code.doGet({ parameter: { token: 'secret-token', person: 'freddiefujiwara', place: 'home', action: 'leave' } });
-    Code.doGet({ parameter: { token: 'secret-token', person: 'freddiefujiwara' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice', place: 'home', action: 'arrive' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice', place: 'home', action: 'leave' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice' } });
     const read = lastJson();
     expect(read.present).toBe(false);
     expect(read.action).toBe('leave');
   });
 
   it('returns an empty presence for an unknown person', () => {
-    Code.doGet({ parameter: { token: 'secret-token', person: 'chipop' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'bob' } });
     expect(lastJson()).toEqual({
-      person: 'chipop', present: false, place: null, action: null, since: null, ageSec: null
+      person: 'bob', present: false, place: null, action: null, since: null, ageSec: null
     });
   });
 
   it('lists the latest presence per person when no person is given', () => {
-    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'freddiefujiwara', place: 'work', action: 'arrive' }) } });
-    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'chipop', place: 'home', action: 'arrive' }) } });
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'work', action: 'arrive' }) } });
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'bob', place: 'home', action: 'arrive' }) } });
     Code.doGet({ parameter: { token: 'secret-token' } });
     const read = lastJson();
-    expect(read.persons.freddiefujiwara.place).toBe('work');
-    expect(read.persons.chipop.place).toBe('home');
+    expect(read.persons.alice.place).toBe('work');
+    expect(read.persons.bob.place).toBe('home');
   });
 
-  it('accepts person identifiers containing dots (aojiru.pudding)', () => {
-    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'aojiru.pudding', place: 'home', action: 'arrive' }) } });
+  it('accepts person identifiers containing dots (a.b)', () => {
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'a.b', place: 'home', action: 'arrive' }) } });
     expect(lastJson().ok).toBe(true);
-    Code.doGet({ parameter: { token: 'secret-token', person: 'aojiru.pudding' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'a.b' } });
     const read = lastJson();
-    expect(read.person).toBe('aojiru.pudding');
+    expect(read.person).toBe('a.b');
     expect(read.present).toBe(true);
   });
 
+  it('enforces the ALLOWED_PERSONS script property when set', () => {
+    props.ALLOWED_PERSONS = 'alice,bob';
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'mallory', place: 'home', action: 'arrive' }) } });
+    expect(lastJson().error).toContain('not allowed');
+
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive' }) } });
+    expect(lastJson().ok).toBe(true);
+
+    Code.doGet({ parameter: { token: 'secret-token', person: 'mallory' } });
+    expect(lastJson().error).toContain('not allowed');
+  });
+
   it('rejects invalid parameters', () => {
-    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'freddiefujiwara', place: 'home', action: 'enter' }) } });
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'enter' }) } });
     expect(lastJson().error).toContain('action');
 
     Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'bad name!', place: 'home', action: 'arrive' }) } });
@@ -136,8 +148,8 @@ describe('presence-gas', () => {
   it('prunes events older than the retention window on write', () => {
     const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000).toISOString();
     sheet.appendRow(['timestamp', 'person', 'place', 'action']);
-    sheet.appendRow([old, 'freddiefujiwara', 'home', 'arrive']);
-    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'freddiefujiwara', place: 'work', action: 'arrive' }) } });
+    sheet.appendRow([old, 'alice', 'home', 'arrive']);
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'work', action: 'arrive' }) } });
     expect(sheet.rows.length).toBe(2); // header + the new event only
     expect(sheet.rows[1][2]).toBe('work');
   });
