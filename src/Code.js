@@ -17,6 +17,9 @@
  *          -> {"person":"alice","present":true,"place":"home",
  *              "action":"arrive","since":"2026-11-22T05:55:00.000Z","ageSec":123}
  *          GET  ?token=... (no person) -> {"persons": { ...latest per person... }}
+ *   History: GET ?token=...&events=1[&person=alice][&since=2026-11-21]
+ *          -> {"events":[{"timestamp":"...","person":"alice",
+ *              "place":"home","action":"arrive"}, ...]} (ascending)
  *
  * The concrete person identifiers are not hardcoded. Set the
  * ALLOWED_PERSONS script property (comma-separated identifiers) to
@@ -40,6 +43,9 @@ export function doGet(e) {
   }
   if (params.action) {
     return createJsonResponse(writeEvent(params.person, params.place, params.action));
+  }
+  if (params.events) {
+    return createJsonResponse(readEvents(params.person, params.since));
   }
   return createJsonResponse(readPresence(params.person));
 }
@@ -147,6 +153,58 @@ export function readPresence(person) {
     }
   });
   return { persons: persons };
+}
+
+/**
+ * Lists recorded events in ascending timestamp order. When person is
+ * given, only that person's events are returned. When since is given,
+ * only events at or after that instant are returned; since accepts a
+ * date ("2026-11-21", treated as the start of that day in UTC) or a
+ * full ISO datetime.
+ */
+export function readEvents(person, since) {
+  const sheet = getEventsSheet();
+  if (!sheet) {
+    return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
+  }
+
+  if (person) {
+    if (!isValidName(person)) {
+      return { error: "Parameter 'person' is invalid." };
+    }
+    if (!isAllowedPerson(person)) {
+      return { error: "Parameter 'person' is not allowed." };
+    }
+  }
+
+  let sinceMs = null;
+  if (since) {
+    sinceMs = parseSince(since);
+    if (sinceMs === null) {
+      return { error: "Parameter 'since' is invalid." };
+    }
+  }
+
+  const events = readRows(sheet)
+    .filter((row) => !person || row.person === person)
+    .filter((row) => sinceMs === null || new Date(row.timestamp).getTime() >= sinceMs)
+    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+  return { events: events };
+}
+
+function parseSince(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  let ms;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    ms = Date.parse(value + 'T00:00:00.000Z');
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/.test(value)) {
+    ms = Date.parse(value);
+  } else {
+    return null;
+  }
+  return isNaN(ms) ? null : ms;
 }
 
 /**

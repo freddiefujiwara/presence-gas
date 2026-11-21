@@ -145,6 +145,59 @@ describe('presence-gas', () => {
     expect(lastJson().error).toContain('person');
   });
 
+  it('lists events in ascending timestamp order', () => {
+    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow(['2026-11-21T10:00:00.000Z', 'alice', 'home', 'leave']);
+    sheet.appendRow(['2026-11-21T08:00:00.000Z', 'alice', 'home', 'arrive']);
+    sheet.appendRow(['2026-11-21T09:00:00.000Z', 'bob', 'work', 'arrive']);
+    Code.doGet({ parameter: { token: 'secret-token', events: '1' } });
+    const read = lastJson();
+    expect(read.events).toEqual([
+      { timestamp: '2026-11-21T08:00:00.000Z', person: 'alice', place: 'home', action: 'arrive' },
+      { timestamp: '2026-11-21T09:00:00.000Z', person: 'bob', place: 'work', action: 'arrive' },
+      { timestamp: '2026-11-21T10:00:00.000Z', person: 'alice', place: 'home', action: 'leave' }
+    ]);
+  });
+
+  it('filters events by person and enforces ALLOWED_PERSONS', () => {
+    props.ALLOWED_PERSONS = 'alice,bob';
+    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow(['2026-11-21T08:00:00.000Z', 'alice', 'home', 'arrive']);
+    sheet.appendRow(['2026-11-21T09:00:00.000Z', 'bob', 'work', 'arrive']);
+    Code.doGet({ parameter: { token: 'secret-token', events: '1', person: 'alice' } });
+    const read = lastJson();
+    expect(read.events.length).toBe(1);
+    expect(read.events[0].person).toBe('alice');
+
+    Code.doGet({ parameter: { token: 'secret-token', events: '1', person: 'mallory' } });
+    expect(lastJson().error).toContain('not allowed');
+  });
+
+  it('filters events by since (date and datetime)', () => {
+    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow(['2026-11-20T23:59:59.000Z', 'alice', 'home', 'arrive']);
+    sheet.appendRow(['2026-11-21T00:00:00.000Z', 'alice', 'home', 'leave']);
+    sheet.appendRow(['2026-11-21T12:00:00.000Z', 'alice', 'work', 'arrive']);
+
+    Code.doGet({ parameter: { token: 'secret-token', events: '1', since: '2026-11-21' } });
+    expect(lastJson().events.length).toBe(2);
+
+    Code.doGet({ parameter: { token: 'secret-token', events: '1', since: '2026-11-21T06:00:00.000Z' } });
+    const read = lastJson();
+    expect(read.events.length).toBe(1);
+    expect(read.events[0].place).toBe('work');
+  });
+
+  it('rejects an invalid since', () => {
+    Code.doGet({ parameter: { token: 'secret-token', events: '1', since: 'not-a-date' } });
+    expect(lastJson().error).toContain('since');
+  });
+
+  it('requires a valid token to list events', () => {
+    Code.doGet({ parameter: { events: '1' } });
+    expect(lastJson()).toEqual({ error: 'Unauthorized.' });
+  });
+
   it('prunes events older than the retention window on write', () => {
     const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000).toISOString();
     sheet.appendRow(['timestamp', 'person', 'place', 'action']);
