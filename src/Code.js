@@ -11,10 +11,10 @@
  * Rows older than RETENTION_DAYS are pruned on write.
  *
  * Every request needs the API_TOKEN script property:
- *   Write: POST {"token": "...", "person": "fumikazu", "place": "home", "action": "arrive"}
+ *   Write: POST {"token": "...", "person": "freddiefujiwara", "place": "home", "action": "arrive"}
  *          GET  ?token=...&person=...&place=...&action=arrive
- *   Read:  GET  ?token=...&person=fumikazu
- *          -> {"person":"fumikazu","present":true,"place":"home",
+ *   Read:  GET  ?token=...&person=freddiefujiwara
+ *          -> {"person":"freddiefujiwara","present":true,"place":"home",
  *              "action":"arrive","since":"2026-11-22T05:55:00.000Z","ageSec":123}
  *          GET  ?token=... (no person) -> {"persons": { ...latest per person... }}
  *
@@ -26,7 +26,7 @@ const SHEET_NAME = 'events';
 const HEADER = ['timestamp', 'person', 'place', 'action'];
 const RETENTION_DAYS = 90;
 const ACTIONS = ['arrive', 'leave'];
-const NAME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
+const NAME_PATTERN = /^[a-zA-Z0-9_.-]{1,32}$/;
 
 export function doGet(e) {
   const params = (e && e.parameter) || {};
