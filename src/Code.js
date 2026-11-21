@@ -1,0 +1,221 @@
+/**
+ * presence-gas
+ *
+ * Records presence events (who arrived at / left where, and when) sent
+ * by iPhone Shortcut automations, and serves each person's current
+ * place derived from their latest event. Other automations (e.g.
+ * alarm-gas) read the current place from here.
+ *
+ * Storage: a spreadsheet (SPREADSHEET_ID script property) with an
+ * "events" sheet: timestamp | person | place | action.
+ * Rows older than RETENTION_DAYS are pruned on write.
+ *
+ * Every request needs the API_TOKEN script property:
+ *   Write: POST {"token": "...", "person": "fumikazu", "place": "home", "action": "arrive"}
+ *          GET  ?token=...&person=...&place=...&action=arrive
+ *   Read:  GET  ?token=...&person=fumikazu
+ *          -> {"person":"fumikazu","present":true,"place":"home",
+ *              "action":"arrive","since":"2026-11-22T05:55:00.000Z","ageSec":123}
+ *          GET  ?token=... (no person) -> {"persons": { ...latest per person... }}
+ *
+ * Run setup() once from the editor: it creates the spreadsheet and
+ * generates API_TOKEN, logging both so they can be copied.
+ */
+
+const SHEET_NAME = 'events';
+const HEADER = ['timestamp', 'person', 'place', 'action'];
+const RETENTION_DAYS = 90;
+const ACTIONS = ['arrive', 'leave'];
+const NAME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
+
+export function doGet(e) {
+  const params = (e && e.parameter) || {};
+  if (!isAuthorized(params.token)) {
+    return createJsonResponse({ error: 'Unauthorized.' });
+  }
+  if (params.action) {
+    return createJsonResponse(writeEvent(params.person, params.place, params.action));
+  }
+  return createJsonResponse(readPresence(params.person));
+}
+
+export function doPost(e) {
+  let body = {};
+  const contents = e && e.postData && e.postData.contents ? e.postData.contents : '';
+  try {
+    body = JSON.parse(contents);
+  } catch (err) {
+    body = {};
+  }
+  if (!isAuthorized(body.token)) {
+    return createJsonResponse({ error: 'Unauthorized.' });
+  }
+  if (body.action) {
+    return createJsonResponse(writeEvent(body.person, body.place, body.action));
+  }
+  return createJsonResponse(readPresence(body.person));
+}
+
+export function createJsonResponse(data) {
+  const output = ContentService.createTextOutput(JSON.stringify(data));
+  output.setMimeType(ContentService.MimeType.JSON);
+  return output;
+}
+
+function isAuthorized(token) {
+  const expected = PropertiesService.getScriptProperties().getProperty('API_TOKEN');
+  return !!expected && !!token && token === expected;
+}
+
+function isValidName(value) {
+  return typeof value === 'string' && NAME_PATTERN.test(value);
+}
+
+export function writeEvent(person, place, action) {
+  if (!isValidName(person)) {
+    return { error: "Parameter 'person' is invalid." };
+  }
+  if (!isValidName(place)) {
+    return { error: "Parameter 'place' is invalid." };
+  }
+  if (!ACTIONS.includes(action)) {
+    return { error: "Parameter 'action' must be 'arrive' or 'leave'." };
+  }
+
+  const sheet = getEventsSheet();
+  if (!sheet) {
+    return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
+  }
+
+  const event = {
+    timestamp: new Date().toISOString(),
+    person: person,
+    place: place,
+    action: action
+  };
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    sheet.appendRow([event.timestamp, event.person, event.place, event.action]);
+    pruneOldRows(sheet);
+  } finally {
+    lock.releaseLock();
+  }
+
+  return { ok: true, event: event, current: currentFor(readRows(sheet), person) };
+}
+
+export function readPresence(person) {
+  const sheet = getEventsSheet();
+  if (!sheet) {
+    return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
+  }
+  const rows = readRows(sheet);
+
+  if (person) {
+    if (!isValidName(person)) {
+      return { error: "Parameter 'person' is invalid." };
+    }
+    return currentFor(rows, person);
+  }
+
+  const persons = {};
+  rows.forEach((row) => {
+    if (!persons[row.person]) {
+      persons[row.person] = currentFor(rows, row.person);
+    }
+  });
+  return { persons: persons };
+}
+
+/**
+ * Derives a person's current presence from their latest event.
+ * present=true only when the latest event is an arrival.
+ */
+export function currentFor(rows, person) {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.person !== person) {
+      continue;
+    }
+    const sinceMs = new Date(row.timestamp).getTime();
+    return {
+      person: person,
+      present: row.action === 'arrive',
+      place: row.place,
+      action: row.action,
+      since: row.timestamp,
+      ageSec: Math.max(0, Math.round((Date.now() - sinceMs) / 1000))
+    };
+  }
+  return {
+    person: person,
+    present: false,
+    place: null,
+    action: null,
+    since: null,
+    ageSec: null
+  };
+}
+
+function getEventsSheet() {
+  const id = PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');
+  if (!id) {
+    return null;
+  }
+  const ss = SpreadsheetApp.openById(id);
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_NAME);
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(HEADER);
+  }
+  return sheet;
+}
+
+function readRows(sheet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) {
+    return [];
+  }
+  const values = sheet.getRange(2, 1, lastRow - 1, 4).getValues();
+  return values.map((row) => ({
+    timestamp: row[0] instanceof Date ? row[0].toISOString() : String(row[0]),
+    person: String(row[1]),
+    place: String(row[2]),
+    action: String(row[3])
+  }));
+}
+
+function pruneOldRows(sheet) {
+  const cutoff = Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  let guard = 0;
+  while (sheet.getLastRow() > 1 && guard < 100) {
+    const raw = sheet.getRange(2, 1).getValue();
+    const t = raw instanceof Date ? raw.getTime() : new Date(raw).getTime();
+    if (isNaN(t) || t < cutoff) {
+      sheet.deleteRow(2);
+      guard++;
+    } else {
+      break;
+    }
+  }
+}
+
+export function setup() {
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('SPREADSHEET_ID')) {
+    const ss = SpreadsheetApp.create('presence-events');
+    const sheet = ss.getSheets()[0];
+    sheet.setName(SHEET_NAME);
+    sheet.appendRow(HEADER);
+    props.setProperty('SPREADSHEET_ID', ss.getId());
+  }
+  if (!props.getProperty('API_TOKEN')) {
+    props.setProperty('API_TOKEN', Utilities.getUuid() + Utilities.getUuid());
+  }
+  Logger.log('SPREADSHEET_ID=' + props.getProperty('SPREADSHEET_ID'));
+  Logger.log('API_TOKEN=' + props.getProperty('API_TOKEN'));
+}

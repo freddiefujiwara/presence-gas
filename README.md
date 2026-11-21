@@ -1,0 +1,58 @@
+# presence-gas
+
+A small Google Apps Script Web App that records presence events
+(who arrived at / left where, and when) and serves each person's
+current place, derived from their latest event.
+
+Writers are iPhone Shortcut automations ("arrived home", "left home",
+"arrived at work", ...). Readers are other automations that want to
+know where someone is right now (for example, whether the tatami-room
+speaker should ring).
+
+## Storage
+
+Events live in a spreadsheet (created by `setup()`, its ID is kept in
+the `SPREADSHEET_ID` script property) on an `events` sheet:
+
+| timestamp | person | place | action |
+| --- | --- | --- | --- |
+| 2026-11-22T05:55:00.000Z | fumikazu | home | arrive |
+
+Rows older than 90 days are pruned on write.
+
+## API
+
+Every request needs the `API_TOKEN` script property as `token`.
+
+Write an event:
+
+```
+POST {"token": "...", "person": "fumikazu", "place": "home", "action": "arrive"}
+GET  ?token=...&person=fumikazu&place=home&action=arrive
+```
+
+`action` is `arrive` or `leave`. `person` and `place` are short
+identifiers (`[a-zA-Z0-9_-]{1,32}`).
+
+Read the current presence:
+
+```
+GET ?token=...&person=fumikazu
+-> {"person":"fumikazu","present":true,"place":"home","action":"arrive",
+    "since":"2026-11-22T05:55:00.000Z","ageSec":123}
+
+GET ?token=...            (no person: latest presence per person)
+-> {"persons": {"fumikazu": {...}, ...}}
+```
+
+`present` is true only when the person's latest event is an arrival.
+Readers should treat an old `since` (large `ageSec`) as "unknown" and
+fall back to their default behaviour.
+
+## Setup
+
+1. Run `setup()` once from the Apps Script editor. It creates the
+   spreadsheet and generates `API_TOKEN`, logging both values.
+2. Deploy as a Web App (anonymous access). CI redeploys on push:
+   non-main branches go to the staging project, main goes to
+   production.

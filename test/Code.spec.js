@@ -1,0 +1,135 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as Code from '../src/Code.js';
+
+// In-memory fake of the events sheet
+function makeSheet() {
+  const rows = [];
+  return {
+    rows,
+    getLastRow: () => rows.length,
+    appendRow: (row) => rows.push(row),
+    getRange: (row, col, numRows) => {
+      if (numRows === undefined) {
+        return { getValue: () => rows[row - 1][col - 1] };
+      }
+      return {
+        getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice())
+      };
+    },
+    deleteRow: (row) => rows.splice(row - 1, 1)
+  };
+}
+
+let sheet;
+let props;
+
+global.ContentService = {
+  createTextOutput: vi.fn((text) => ({ text, setMimeType: vi.fn() })),
+  MimeType: { JSON: 'application/json' }
+};
+
+global.PropertiesService = {
+  getScriptProperties: () => ({
+    getProperty: (key) => props[key] ?? null,
+    setProperty: (key, value) => { props[key] = value; }
+  })
+};
+
+global.SpreadsheetApp = {
+  openById: vi.fn(() => ({
+    getSheetByName: () => sheet,
+    insertSheet: () => sheet
+  })),
+  create: vi.fn()
+};
+
+global.LockService = {
+  getScriptLock: () => ({ waitLock: vi.fn(), releaseLock: vi.fn() })
+};
+
+global.Utilities = { getUuid: vi.fn() };
+global.Logger = { log: vi.fn() };
+
+function lastJson() {
+  const calls = global.ContentService.createTextOutput.mock.calls;
+  return JSON.parse(calls[calls.length - 1][0]);
+}
+
+describe('presence-gas', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sheet = makeSheet();
+    props = { API_TOKEN: 'secret-token', SPREADSHEET_ID: 'sheet-id' };
+  });
+
+  it('rejects requests without a valid token', () => {
+    Code.doGet({ parameter: {} });
+    expect(lastJson()).toEqual({ error: 'Unauthorized.' });
+
+    Code.doPost({ postData: { contents: JSON.stringify({ person: 'fumikazu' }) } });
+    expect(lastJson()).toEqual({ error: 'Unauthorized.' });
+  });
+
+  it('writes an event via POST and derives current presence', () => {
+    Code.doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'secret-token', person: 'fumikazu', place: 'home', action: 'arrive'
+        })
+      }
+    });
+    const written = lastJson();
+    expect(written.ok).toBe(true);
+    expect(written.current.present).toBe(true);
+    expect(written.current.place).toBe('home');
+    expect(sheet.rows.length).toBe(2); // header + 1 event
+
+    Code.doGet({ parameter: { token: 'secret-token', person: 'fumikazu' } });
+    const read = lastJson();
+    expect(read.person).toBe('fumikazu');
+    expect(read.present).toBe(true);
+    expect(read.ageSec).toBeGreaterThanOrEqual(0);
+  });
+
+  it('marks the person as not present after a leave event', () => {
+    Code.doGet({ parameter: { token: 'secret-token', person: 'fumikazu', place: 'home', action: 'arrive' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'fumikazu', place: 'home', action: 'leave' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'fumikazu' } });
+    const read = lastJson();
+    expect(read.present).toBe(false);
+    expect(read.action).toBe('leave');
+  });
+
+  it('returns an empty presence for an unknown person', () => {
+    Code.doGet({ parameter: { token: 'secret-token', person: 'chiho' } });
+    expect(lastJson()).toEqual({
+      person: 'chiho', present: false, place: null, action: null, since: null, ageSec: null
+    });
+  });
+
+  it('lists the latest presence per person when no person is given', () => {
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'fumikazu', place: 'work', action: 'arrive' }) } });
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'chiho', place: 'home', action: 'arrive' }) } });
+    Code.doGet({ parameter: { token: 'secret-token' } });
+    const read = lastJson();
+    expect(read.persons.fumikazu.place).toBe('work');
+    expect(read.persons.chiho.place).toBe('home');
+  });
+
+  it('rejects invalid parameters', () => {
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'fumikazu', place: 'home', action: 'enter' }) } });
+    expect(lastJson().error).toContain('action');
+
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'bad name!', place: 'home', action: 'arrive' }) } });
+    expect(lastJson().error).toContain('person');
+  });
+
+  it('prunes events older than the retention window on write', () => {
+    const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000).toISOString();
+    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow([old, 'fumikazu', 'home', 'arrive']);
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'fumikazu', place: 'work', action: 'arrive' }) } });
+    expect(sheet.rows.length).toBe(2); // header + the new event only
+    expect(sheet.rows[1][2]).toBe('work');
+  });
+});
