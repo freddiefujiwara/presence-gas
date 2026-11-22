@@ -31,6 +31,11 @@ POST {"token": "...", "person": "alice", "place": "home", "action": "arrive"}
 GET  ?token=...&person=alice&place=home&action=arrive
 ```
 
+An optional `timestamp` (ISO 8601 with timezone) records the event at
+that instant instead of now — for writers that derive events from
+another signal, such as a school gate mail. It must be within the
+90-day retention window and at most a day in the future.
+
 `action` is `arrive` or `leave`. `person` and `place` are short
 identifiers (`[a-zA-Z0-9_.-]{1,32}`).
 
