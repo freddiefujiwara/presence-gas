@@ -36,6 +36,12 @@ that instant instead of now — for writers that derive events from
 another signal, such as a school gate mail. It must be within the
 90-day retention window and at most a day in the future.
 
+A write that repeats the person's latest event (same `place` and
+`action`) is a no-op: nothing is appended, the original `since` is
+kept, and the response carries `"deduped": true`. Repeated triggers
+(geofence flapping, Wi-Fi reconnects, double taps) are therefore
+harmless.
+
 `action` is `arrive` or `leave`. `person` and `place` are short
 identifiers (`[a-zA-Z0-9_.-]{1,32}`).
 

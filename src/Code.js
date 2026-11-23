@@ -18,6 +18,10 @@
  *          retention window and at most a day in the future. Writers
  *          that derive events from another signal (e.g. a school gate
  *          mail) use it to backdate the event to when it happened.
+ *          A write that repeats the person's latest event (same place
+ *          and action) is a no-op: nothing is appended and the response
+ *          carries "deduped": true. This makes repeated triggers
+ *          (geofence flapping, Wi-Fi reconnects, double taps) harmless.
  *   Read:  GET  ?token=...&person=alice
  *          -> {"person":"alice","present":true,"place":"home",
  *              "action":"arrive","since":"2026-11-22T05:55:00.000Z","ageSec":123}
@@ -150,13 +154,24 @@ export function writeEvent(person, place, action, timestamp) {
   const lock = LockService.getScriptLock();
   lock.waitLock(5000);
   try {
+    const rows = readRows(sheet);
+    const latest = latestRowFor(rows, person);
+    if (latest && latest.place === place && latest.action === action) {
+      // Repeating the current state changes nothing; skip the append so
+      // the original "since" (and the retention pruning) stay untouched.
+      return {
+        ok: true,
+        deduped: true,
+        event: { timestamp: latest.timestamp, person: person, place: place, action: action },
+        current: currentFor(rows, person)
+      };
+    }
     sheet.appendRow([event.timestamp, event.person, event.place, event.action]);
     pruneOldRows(sheet);
+    return { ok: true, event: event, current: currentFor(readRows(sheet), person) };
   } finally {
     lock.releaseLock();
   }
-
-  return { ok: true, event: event, current: currentFor(readRows(sheet), person) };
 }
 
 export function readPresence(person) {
@@ -238,32 +253,41 @@ function parseSince(value) {
 }
 
 /**
+ * The person's most recent recorded event (last matching row), or null.
+ */
+function latestRowFor(rows, person) {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].person === person) {
+      return rows[i];
+    }
+  }
+  return null;
+}
+
+/**
  * Derives a person's current presence from their latest event.
  * present=true only when the latest event is an arrival.
  */
 export function currentFor(rows, person) {
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i];
-    if (row.person !== person) {
-      continue;
-    }
-    const sinceMs = new Date(row.timestamp).getTime();
+  const row = latestRowFor(rows, person);
+  if (!row) {
     return {
       person: person,
-      present: row.action === 'arrive',
-      place: row.place,
-      action: row.action,
-      since: row.timestamp,
-      ageSec: Math.max(0, Math.round((Date.now() - sinceMs) / 1000))
+      present: false,
+      place: null,
+      action: null,
+      since: null,
+      ageSec: null
     };
   }
+  const sinceMs = new Date(row.timestamp).getTime();
   return {
     person: person,
-    present: false,
-    place: null,
-    action: null,
-    since: null,
-    ageSec: null
+    present: row.action === 'arrive',
+    place: row.place,
+    action: row.action,
+    since: row.timestamp,
+    ageSec: Math.max(0, Math.round((Date.now() - sinceMs) / 1000))
   };
 }
 

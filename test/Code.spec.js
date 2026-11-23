@@ -255,4 +255,54 @@ describe('presence-gas', () => {
     expect(sheet.rows.length).toBe(2); // header + the new event only
     expect(sheet.rows[1][2]).toBe('work');
   });
+
+  it('dedupes a write that repeats the latest event (same place and action)', () => {
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive' }) } });
+    const first = lastJson();
+    expect(first.ok).toBe(true);
+    expect(first.deduped).toBeUndefined();
+    expect(sheet.rows.length).toBe(2); // header + 1 event
+
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive' }) } });
+    const second = lastJson();
+    expect(second.ok).toBe(true);
+    expect(second.deduped).toBe(true);
+    expect(second.event.timestamp).toBe(first.event.timestamp);
+    expect(second.current.since).toBe(first.current.since);
+    expect(sheet.rows.length).toBe(2); // nothing appended
+  });
+
+  it('dedupes a repeated leave as well', () => {
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice', place: 'home', action: 'arrive' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice', place: 'home', action: 'leave' } });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'alice', place: 'home', action: 'leave' } });
+    expect(lastJson().deduped).toBe(true);
+    expect(sheet.rows.length).toBe(3); // header + arrive + leave
+  });
+
+  it('does not dedupe a transition: different place or different action is recorded', () => {
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive' }) } });
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'work', action: 'arrive' }) } });
+    expect(lastJson().deduped).toBeUndefined();
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'work', action: 'leave' }) } });
+    expect(lastJson().deduped).toBeUndefined();
+    expect(sheet.rows.length).toBe(4); // header + 3 events
+  });
+
+  it('dedupes against the same person only, not other persons', () => {
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'arrive' }) } });
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'bob', place: 'home', action: 'arrive' }) } });
+    expect(lastJson().deduped).toBeUndefined();
+    expect(sheet.rows.length).toBe(3); // header + 2 events
+  });
+
+  it('dedupes a backdated write that repeats the latest event', () => {
+    const past = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'leave', timestamp: past }) } });
+    expect(lastJson().ok).toBe(true);
+    Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'home', action: 'leave', timestamp: past }) } });
+    const second = lastJson();
+    expect(second.deduped).toBe(true);
+    expect(sheet.rows.length).toBe(2); // header + 1 event
+  });
 });
