@@ -42,6 +42,7 @@
 const SHEET_NAME = 'events';
 const HEADER = ['timestamp', 'person', 'place', 'action'];
 const RETENTION_DAYS = 90;
+const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const ACTIONS = ['arrive', 'leave'];
 const NAME_PATTERN = /^[a-zA-Z0-9_.-]{1,32}$/;
 
@@ -113,12 +114,28 @@ function parseEventTimestamp(value) {
   return isNaN(ms) ? null : ms;
 }
 
-export function writeEvent(person, place, action, timestamp) {
+/**
+ * The shared "person" parameter checks: returns the error object to
+ * send back, or null when the person is acceptable.
+ */
+function personError(person) {
   if (!isValidName(person)) {
     return { error: "Parameter 'person' is invalid." };
   }
   if (!isAllowedPerson(person)) {
     return { error: "Parameter 'person' is not allowed." };
+  }
+  return null;
+}
+
+function notSetUpError() {
+  return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
+}
+
+export function writeEvent(person, place, action, timestamp) {
+  const personErr = personError(person);
+  if (personErr) {
+    return personErr;
   }
   if (!isValidName(place)) {
     return { error: "Parameter 'place' is invalid." };
@@ -133,7 +150,7 @@ export function writeEvent(person, place, action, timestamp) {
     if (parsed === null) {
       return { error: "Parameter 'timestamp' is invalid." };
     }
-    if (parsed < eventMs - RETENTION_DAYS * 24 * 60 * 60 * 1000 || parsed > eventMs + MAX_FUTURE_MS) {
+    if (parsed < eventMs - RETENTION_MS || parsed > eventMs + MAX_FUTURE_MS) {
       return { error: "Parameter 'timestamp' is out of range." };
     }
     eventMs = parsed;
@@ -141,7 +158,7 @@ export function writeEvent(person, place, action, timestamp) {
 
   const sheet = getEventsSheet();
   if (!sheet) {
-    return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
+    return notSetUpError();
   }
 
   const event = {
@@ -177,16 +194,14 @@ export function writeEvent(person, place, action, timestamp) {
 export function readPresence(person) {
   const sheet = getEventsSheet();
   if (!sheet) {
-    return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
+    return notSetUpError();
   }
   const rows = readRows(sheet);
 
   if (person) {
-    if (!isValidName(person)) {
-      return { error: "Parameter 'person' is invalid." };
-    }
-    if (!isAllowedPerson(person)) {
-      return { error: "Parameter 'person' is not allowed." };
+    const personErr = personError(person);
+    if (personErr) {
+      return personErr;
     }
     return currentFor(rows, person);
   }
@@ -210,15 +225,13 @@ export function readPresence(person) {
 export function readEvents(person, since) {
   const sheet = getEventsSheet();
   if (!sheet) {
-    return { error: 'Not set up: SPREADSHEET_ID is missing. Run setup() first.' };
+    return notSetUpError();
   }
 
   if (person) {
-    if (!isValidName(person)) {
-      return { error: "Parameter 'person' is invalid." };
-    }
-    if (!isAllowedPerson(person)) {
-      return { error: "Parameter 'person' is not allowed." };
+    const personErr = personError(person);
+    if (personErr) {
+      return personErr;
     }
   }
 
@@ -322,7 +335,7 @@ function readRows(sheet) {
 }
 
 function pruneOldRows(sheet) {
-  const cutoff = Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const cutoff = Date.now() - RETENTION_MS;
   let guard = 0;
   while (sheet.getLastRow() > 1 && guard < 100) {
     const raw = sheet.getRange(2, 1).getValue();

@@ -65,6 +65,18 @@ GET ?token=...            (no person: latest presence per person)
 Readers should treat an old `since` (large `ageSec`) as "unknown" and
 fall back to their default behaviour.
 
+Read the event history:
+
+```
+GET ?token=...&events=1[&person=alice][&since=2026-11-21]
+-> {"events":[{"timestamp":"...","person":"alice","place":"home",
+    "action":"arrive"}, ...]}
+```
+
+Events come back in ascending timestamp order. `since` accepts a
+date (`2026-11-21`, treated as the start of that day in UTC) or a
+full ISO datetime. Daily aggregations read the history this way.
+
 ## Setup
 
 1. Run `setup()` once from the Apps Script editor. It creates the
