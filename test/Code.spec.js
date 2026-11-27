@@ -305,4 +305,70 @@ describe('presence-gas', () => {
     expect(second.deduped).toBe(true);
     expect(sheet.rows.length).toBe(2); // header + 1 event
   });
+
+  const post = (body) => Code.doPost({
+    postData: { contents: JSON.stringify({ token: 'secret-token', ...body }) }
+  });
+  const at = (minutes) => new Date(Date.now() - (120 - minutes) * 60 * 1000).toISOString();
+
+  it('cancels a flicker round trip: leave then arrive seconds later', () => {
+    const t0 = at(0);
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: t0 });
+    post({ person: 'alice', place: 'home', action: 'leave', timestamp: at(60) });
+    expect(sheet.rows.length).toBe(3); // header + arrive + leave
+
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(60.5) });
+    const res = lastJson();
+    expect(res.ok).toBe(true);
+    expect(res.cancelled).toBe(true);
+    expect(res.event.action).toBe('leave');
+    expect(res.current.present).toBe(true);
+    expect(res.current.since).toBe(t0);
+    expect(sheet.rows.length).toBe(2); // the leave row is gone
+  });
+
+  it('cancels an inverted same-second pair (the 2026-11-26 Wi-Fi drop)', () => {
+    post({ person: 'alice', place: 'home', action: 'leave', timestamp: at(0) });
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(90) });
+    post({ person: 'alice', place: 'home', action: 'leave', timestamp: at(119.016) });
+    expect(sheet.rows.length).toBe(4); // header + 3 events: the leave stands for now
+
+    // The racing arrive carries the earlier timestamp but is written last.
+    const t90 = sheet.rows[2][0];
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(119) });
+    const res = lastJson();
+    expect(res.cancelled).toBe(true);
+    expect(res.current.present).toBe(true);
+    expect(res.current.since).toBe(t90);
+    expect(sheet.rows.length).toBe(3); // header + leave + arrive
+  });
+
+  it('records a genuine short outing that takes longer than the window', () => {
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(0) });
+    post({ person: 'alice', place: 'home', action: 'leave', timestamp: at(60) });
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(70) });
+    const res = lastJson();
+    expect(res.cancelled).toBeUndefined();
+    expect(sheet.rows.length).toBe(4); // header + 3 events
+    expect(res.current.present).toBe(true);
+  });
+
+  it('does not cancel a first-ever arrive/leave pair (no previous state)', () => {
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(0) });
+    post({ person: 'alice', place: 'home', action: 'leave', timestamp: at(0.5) });
+    const res = lastJson();
+    expect(res.cancelled).toBeUndefined();
+    expect(sheet.rows.length).toBe(3); // header + arrive + leave
+    expect(res.current.present).toBe(false);
+  });
+
+  it('does not cancel across places', () => {
+    post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(0) });
+    post({ person: 'alice', place: 'home', action: 'leave', timestamp: at(60) });
+    post({ person: 'alice', place: 'work', action: 'arrive', timestamp: at(60.5) });
+    const res = lastJson();
+    expect(res.cancelled).toBeUndefined();
+    expect(sheet.rows.length).toBe(4); // header + 3 events
+    expect(res.current.place).toBe('work');
+  });
 });

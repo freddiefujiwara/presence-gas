@@ -22,6 +22,15 @@
  *          and action) is a no-op: nothing is appended and the response
  *          carries "deduped": true. This makes repeated triggers
  *          (geofence flapping, Wi-Fi reconnects, double taps) harmless.
+ *          A write that completes a round trip within FLICKER_WINDOW_MS
+ *          (the new event restores the state that preceded the person's
+ *          latest event at the same place) cancels that latest event
+ *          instead: its row is deleted, nothing is appended, and the
+ *          response carries "cancelled": true. A momentary Wi-Fi drop
+ *          at home (leave, then arrive seconds later, in either order)
+ *          therefore leaves no trace, while a genuine transition - one
+ *          that does not restore the previous state, or takes longer
+ *          than the window - is recorded as before.
  *   Read:  GET  ?token=...&person=alice
  *          -> {"person":"alice","present":true,"place":"home",
  *              "action":"arrive","since":"2026-11-22T05:55:00.000Z","ageSec":123}
@@ -102,6 +111,7 @@ function isAllowedPerson(person) {
 }
 
 const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
+const FLICKER_WINDOW_MS = 3 * 60 * 1000;
 
 function parseEventTimestamp(value) {
   if (typeof value !== 'string') {
@@ -172,7 +182,28 @@ export function writeEvent(person, place, action, timestamp) {
   lock.waitLock(5000);
   try {
     const rows = readRows(sheet);
-    const latest = latestRowFor(rows, person);
+    const latestIndex = latestRowIndexFor(rows, person);
+    const latest = latestIndex >= 0 ? rows[latestIndex] : null;
+    if (
+      latest &&
+      latest.place === place &&
+      latest.action !== action &&
+      Math.abs(eventMs - new Date(latest.timestamp).getTime()) <= FLICKER_WINDOW_MS
+    ) {
+      const before = previousRowFor(rows, person, place, latestIndex);
+      if (before && before.action === action) {
+        // Round trip within the window: the excursion never really
+        // happened. Remove the latest event and record nothing.
+        sheet.deleteRow(latestIndex + 2);
+        rows.splice(latestIndex, 1);
+        return {
+          ok: true,
+          cancelled: true,
+          event: { timestamp: latest.timestamp, person: person, place: place, action: latest.action },
+          current: currentFor(rows, person)
+        };
+      }
+    }
     if (latest && latest.place === place && latest.action === action) {
       // Repeating the current state changes nothing; skip the append so
       // the original "since" (and the retention pruning) stay untouched.
@@ -263,6 +294,32 @@ function parseSince(value) {
     return null;
   }
   return isNaN(ms) ? null : ms;
+}
+
+/**
+ * Index of the person's most recent recorded event in rows, or -1.
+ * The matching sheet row is index + 2 (header row plus 1-based rows).
+ */
+function latestRowIndexFor(rows, person) {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].person === person) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The person's most recent event at the given place recorded before
+ * the row at beforeIndex, or null when there is none.
+ */
+function previousRowFor(rows, person, place, beforeIndex) {
+  for (let i = beforeIndex - 1; i >= 0; i--) {
+    if (rows[i].person === person && rows[i].place === place) {
+      return rows[i];
+    }
+  }
+  return null;
 }
 
 /**
