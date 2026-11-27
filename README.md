@@ -42,6 +42,15 @@ kept, and the response carries `"deduped": true`. Repeated triggers
 (geofence flapping, Wi-Fi reconnects, double taps) are therefore
 harmless.
 
+A write that completes a round trip within 3 minutes — the new event
+restores the state that preceded the person's latest event at the
+same place — cancels that latest event instead: its row is deleted,
+nothing is appended, and the response carries `"cancelled": true`.
+A momentary Wi-Fi drop at home (leave, then arrive seconds later, in
+either order) therefore leaves no trace, while a genuine transition
+(one that does not restore the previous state, or takes longer than
+the window) is recorded as before.
+
 `action` is `arrive` or `leave`. `person` and `place` are short
 identifiers (`[a-zA-Z0-9_.-]{1,32}`).
 
