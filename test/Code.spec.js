@@ -50,6 +50,10 @@ global.LockService = {
 global.Utilities = { getUuid: vi.fn() };
 global.Logger = { log: vi.fn() };
 
+global.UrlFetchApp = {
+  fetch: vi.fn(() => ({ getResponseCode: () => 200, getContentText: () => '{"ok":true}' }))
+};
+
 function lastJson() {
   const calls = global.ContentService.createTextOutput.mock.calls;
   return JSON.parse(calls[calls.length - 1][0]);
@@ -370,5 +374,80 @@ describe('presence-gas', () => {
     expect(res.cancelled).toBeUndefined();
     expect(sheet.rows.length).toBe(4); // header + 3 events
     expect(res.current.place).toBe('work');
+  });
+
+  describe('push to alarm-gas', () => {
+    const pushCalls = () => global.UrlFetchApp.fetch.mock.calls;
+    const lastPush = () => {
+      const calls = pushCalls();
+      return { url: calls[calls.length - 1][0], payload: JSON.parse(calls[calls.length - 1][1].payload) };
+    };
+    const enablePush = () => {
+      props.ALARM_PUSH_URL = 'https://alarm.example/exec';
+      props.ALARM_PUSH_TOKEN = 'push-secret';
+    };
+
+    it('does not push while the push properties are unset', () => {
+      post({ person: 'alice', place: 'home', action: 'arrive' });
+      expect(lastJson().ok).toBe(true);
+      expect(pushCalls().length).toBe(0);
+    });
+
+    it('pushes the resulting state after a write', () => {
+      enablePush();
+      post({ person: 'alice', place: 'home', action: 'arrive' });
+      const written = lastJson();
+      expect(written.ok).toBe(true);
+      expect(pushCalls().length).toBe(1);
+      const push = lastPush();
+      expect(push.url).toBe('https://alarm.example/exec');
+      expect(push.payload).toEqual({
+        action: 'presence_event',
+        push_token: 'push-secret',
+        person: 'alice',
+        place: 'home',
+        event_action: 'arrive',
+        at: written.current.since
+      });
+    });
+
+    it('pushes the unchanged state after a deduped write', () => {
+      enablePush();
+      post({ person: 'alice', place: 'home', action: 'arrive' });
+      const firstAt = lastPush().payload.at;
+      post({ person: 'alice', place: 'home', action: 'arrive' });
+      expect(lastJson().deduped).toBe(true);
+      expect(pushCalls().length).toBe(2);
+      expect(lastPush().payload.at).toBe(firstAt);
+    });
+
+    it('pushes the restored state after a flicker cancellation', () => {
+      enablePush();
+      const t0 = at(0);
+      post({ person: 'alice', place: 'home', action: 'arrive', timestamp: t0 });
+      post({ person: 'alice', place: 'home', action: 'leave', timestamp: at(60) });
+      post({ person: 'alice', place: 'home', action: 'arrive', timestamp: at(60.5) });
+      expect(lastJson().cancelled).toBe(true);
+      const push = lastPush();
+      expect(push.payload.event_action).toBe('arrive');
+      expect(push.payload.at).toBe(t0);
+    });
+
+    it('does not push for a rejected write', () => {
+      enablePush();
+      post({ person: 'alice', place: 'home', action: 'enter' });
+      expect(lastJson().error).toContain('action');
+      expect(pushCalls().length).toBe(0);
+    });
+
+    it('a failing push does not fail the write', () => {
+      enablePush();
+      global.UrlFetchApp.fetch.mockImplementationOnce(() => {
+        throw new Error('network down');
+      });
+      post({ person: 'alice', place: 'home', action: 'arrive' });
+      expect(lastJson().ok).toBe(true);
+      expect(sheet.rows.length).toBe(2); // header + 1 event
+    });
   });
 });

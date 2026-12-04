@@ -86,6 +86,25 @@ Events come back in ascending timestamp order. `since` accepts a
 date (`2026-11-21`, treated as the start of that day in UTC) or a
 full ISO datetime. Daily aggregations read the history this way.
 
+## Push to alarm-gas (optional)
+
+With the `ALARM_PUSH_URL` (the alarm-gas `/exec` URL) and
+`ALARM_PUSH_TOKEN` script properties set, every accepted write —
+an append, a dedupe, or a flicker cancellation — also POSTs the
+person's resulting latest state to alarm-gas's `presence_event`
+action:
+
+```
+POST {"action":"presence_event","push_token":"...",
+      "person":"alice","place":"home","event_action":"arrive",
+      "at":"2026-11-22T05:55:00.000Z"}
+```
+
+`ALARM_PUSH_TOKEN` must match alarm-gas's `PRESENCE_PUSH_TOKEN`
+property. The push mirrors what a read would return, so alarm-gas
+no longer polls this service every minute; a failed push never
+fails the write, and alarm-gas reconciles with an hourly read.
+
 ## Setup
 
 1. Run `setup()` once from the Apps Script editor. It creates the
