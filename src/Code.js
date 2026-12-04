@@ -44,6 +44,17 @@
  * restrict which persons are accepted; when unset, any well-formed
  * identifier is accepted.
  *
+ * Push to alarm-gas (optional): with the ALARM_PUSH_URL (the
+ * alarm-gas /exec URL) and ALARM_PUSH_TOKEN (the shared secret its
+ * PRESENCE_PUSH_TOKEN property holds) script properties set, every
+ * accepted write — an append, a dedupe, or a flicker cancellation —
+ * also POSTs the person's resulting latest state to alarm-gas's
+ * "presence_event" action, so alarm-gas no longer has to poll this
+ * service every minute. The push mirrors what a read would return
+ * (person, place, action, since). A failed push never fails the
+ * write: the sheet stays the source of truth, and alarm-gas
+ * reconciles with an hourly read.
+ *
  * Run setup() once from the editor: it creates the spreadsheet and
  * generates API_TOKEN, logging both so they can be copied.
  */
@@ -61,7 +72,7 @@ export function doGet(e) {
     return createJsonResponse({ error: 'Unauthorized.' });
   }
   if (params.action) {
-    return createJsonResponse(writeEvent(params.person, params.place, params.action, params.timestamp));
+    return createJsonResponse(writeAndPush(params.person, params.place, params.action, params.timestamp));
   }
   if (params.events) {
     return createJsonResponse(readEvents(params.person, params.since));
@@ -81,7 +92,7 @@ export function doPost(e) {
     return createJsonResponse({ error: 'Unauthorized.' });
   }
   if (body.action) {
-    return createJsonResponse(writeEvent(body.person, body.place, body.action, body.timestamp));
+    return createJsonResponse(writeAndPush(body.person, body.place, body.action, body.timestamp));
   }
   return createJsonResponse(readPresence(body.person));
 }
@@ -219,6 +230,57 @@ export function writeEvent(person, place, action, timestamp) {
     return { ok: true, event: event, current: currentFor(readRows(sheet), person) };
   } finally {
     lock.releaseLock();
+  }
+}
+
+/**
+ * writeEvent plus the alarm-gas push: after an accepted write, the
+ * person's resulting latest state (the "current" every write
+ * outcome carries — append, dedupe, and flicker cancellation alike)
+ * is pushed so alarm-gas can act on it without polling. Runs after
+ * writeEvent returns, so the sheet lock is never held across the
+ * fetch.
+ */
+export function writeAndPush(person, place, action, timestamp) {
+  const result = writeEvent(person, place, action, timestamp);
+  if (result && result.ok && result.current) {
+    pushPresence(result.current);
+  }
+  return result;
+}
+
+/**
+ * POSTs one person's current presence to alarm-gas's presence_event
+ * action. No-ops unless ALARM_PUSH_URL and ALARM_PUSH_TOKEN are set.
+ * Never throws: a failed push must not fail the write it follows —
+ * alarm-gas reconciles with an hourly read.
+ */
+export function pushPresence(current) {
+  try {
+    if (!current || !current.since) {
+      return;
+    }
+    const props = PropertiesService.getScriptProperties();
+    const url = props.getProperty('ALARM_PUSH_URL');
+    const token = props.getProperty('ALARM_PUSH_TOKEN');
+    if (!url || !token) {
+      return;
+    }
+    UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify({
+        action: 'presence_event',
+        push_token: token,
+        person: current.person,
+        place: current.place,
+        event_action: current.action,
+        at: current.since
+      }),
+      muteHttpExceptions: true
+    });
+  } catch (err) {
+    // Deliberately swallowed: see the docstring above.
   }
 }
 
