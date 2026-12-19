@@ -11,6 +11,49 @@ speaker should ring).
 
 ## Storage
 
+### Optional: one-time trip location from iPhone
+
+This feature is off unless both new Script Properties, `TRIP_DEVICE_TOKEN` and
+`TRIP_REQUESTER_TOKEN`, are configured with independent high-entropy secrets
+that differ from `API_TOKEN`. Keep them on the device and in the authorized
+requester's trusted client respectively; never put them in an email, URL,
+shortcut shared with others, or source code. The two roles are not interchangeable.
+All actions below use JSON POST to the existing web-app URL with
+`{"action":"...","token":"..."}` and the fields specified below.
+
+1. **Personally enable:** an iPhone shortcut using the device token sends
+   `trip_start`. Sharing lasts at most 15 minutes. A separate stop shortcut
+   sends `trip_stop` to erase pending requests and any unread location.
+2. **Request:** an authorized client uses its requester token to send
+   `trip_request`. If accepted, it gets a `requestId` (valid for at most
+   two minutes). Only then may the client send an email to the opted-in
+   iPhone account with a fixed subject prefix and the request ID in the
+   subject. There is no email-sending code in this service.
+3. **Wake:** in Shortcuts, make an Email automation for the designated
+   account, sender and subject prefix. Enable immediate execution if
+   available. Extract the ID from the incoming subject. The email is only a
+   wake signal: the device must POST `trip_check` with that `requestId` and
+   stop unless the response says `pending: true`. If the automation cannot
+   read the subject, stop instead of substituting any other request ID.
+4. **Respond once:** take one fresh position and POST `trip_submit` with the
+   same `requestId`, numeric `latitude` and `longitude`, and an ISO-8601
+   `capturedAt` (including timezone) for the fresh reading. Duplicate,
+   mismatched and expired attempts are rejected. No coordinate goes in email.
+5. **Read once:** the authorized requester sends `trip_result` with that
+   `requestId`. A result is coarse (three decimal places), consumed on
+   retrieval, and cached for at most 90 seconds. Nothing is added to the
+   presence sheet or pushed to alarm-gas. A cache miss fails closed; it is not
+   proof that the device is at its last location.
+
+First verify the complete flow with fictional coordinates, including the
+iPhone while locked and in an active call. Email delivery, access to the
+automation's input, and background location acquisition vary with iPhone
+settings; local tests do not verify any of those. Do not enable real sharing
+until the owner has approved the setup and tested these states. The recipient
+of a result can retain it separately: don't put coordinates in chat or logs.
+
+### Arrival and departure history
+
 Events live in a spreadsheet (created by `setup()`, its ID is kept in
 the `SPREADSHEET_ID` script property) on an `events` sheet:
 

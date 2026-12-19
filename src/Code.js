@@ -88,6 +88,9 @@ export function doPost(e) {
   } catch (err) {
     body = {};
   }
+  if (body && typeof body.action === 'string' && body.action.startsWith('trip_')) {
+    return createJsonResponse(handleTripLocation(body));
+  }
   if (!isAuthorized(body.token)) {
     return createJsonResponse({ error: 'Unauthorized.' });
   }
@@ -106,6 +109,104 @@ export function createJsonResponse(data) {
 function isAuthorized(token) {
   const expected = PropertiesService.getScriptProperties().getProperty('API_TOKEN');
   return !!expected && !!token && token === expected;
+}
+
+// An opt-in, single-device snapshot, independent of the presence spreadsheet.
+const TRIP_KEY = 'trip-location-v1';
+const TRIP_RESULT_KEY = 'trip-result-v1';
+const TRIP_SECONDS = 15 * 60;
+const TRIP_REQUEST_MS = 2 * 60 * 1000;
+const TRIP_RESULT_MS = 90 * 1000;
+const TRIP_DEVICE_ACTIONS = ['trip_start', 'trip_stop', 'trip_check', 'trip_submit'];
+const TRIP_REQUESTER_ACTIONS = ['trip_request', 'trip_result'];
+
+function handleTripLocation(body) {
+  const props = PropertiesService.getScriptProperties();
+  const device = props.getProperty('TRIP_DEVICE_TOKEN');
+  const requester = props.getProperty('TRIP_REQUESTER_TOKEN');
+  const legacy = props.getProperty('API_TOKEN');
+  const unauthorized = { error: 'Unauthorized.' };
+  if (!device || !requester || device === requester || device === legacy || requester === legacy) {
+    return unauthorized;
+  }
+  const { action } = body;
+  const isDevice = TRIP_DEVICE_ACTIONS.includes(action);
+  if ((!isDevice && !TRIP_REQUESTER_ACTIONS.includes(action)) ||
+      body.token !== (isDevice ? device : requester)) {
+    return unauthorized;
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(2000)) return { error: 'Busy.' };
+  try {
+    const now = Date.now();
+    const cache = CacheService.getScriptCache();
+    if (action === 'trip_stop') {
+      cache.remove(TRIP_KEY);
+      cache.remove(TRIP_RESULT_KEY);
+      return { active: false };
+    }
+    if (action === 'trip_start') {
+      const expires = now + TRIP_SECONDS * 1000;
+      cache.remove(TRIP_RESULT_KEY);
+      cache.put(TRIP_KEY, JSON.stringify({ expires }), TRIP_SECONDS);
+      return { active: true, expiresAt: new Date(expires).toISOString() };
+    }
+    const raw = cache.get(TRIP_KEY);
+    const state = raw ? JSON.parse(raw) : null;
+    if (!state || now >= state.expires) {
+      if (state) cache.remove(TRIP_KEY);
+      cache.remove(TRIP_RESULT_KEY);
+      return { error: 'Trip sharing is off.' };
+    }
+    const save = () => {
+      cache.put(TRIP_KEY, JSON.stringify(state), Math.ceil((state.expires - now) / 1000));
+    };
+    const pending = state.pending;
+    if (action === 'trip_request') {
+      if (pending && now < pending.expires) return { error: 'Request already pending.' };
+      const expires = Math.min(now + TRIP_REQUEST_MS, state.expires);
+      state.pending = { id: Utilities.getUuid(), issued: now, expires };
+      cache.remove(TRIP_RESULT_KEY);
+      save();
+      return { requestId: state.pending.id, expiresAt: new Date(expires).toISOString() };
+    }
+    if (action === 'trip_result') {
+      const rawResult = cache.get(TRIP_RESULT_KEY);
+      const result = rawResult ? JSON.parse(rawResult) : null;
+      if (result && now < result.expires && body.requestId === result.id) {
+        cache.remove(TRIP_RESULT_KEY);
+        return { location: result.location };
+      }
+      return { location: null };
+    }
+    if (!pending || now >= pending.expires || body.requestId !== pending.id) {
+      return { error: 'No valid request.' };
+    }
+    if (action === 'trip_check') return { pending: true };
+    const { latitude, longitude, capturedAt } = body;
+    const captured = parseEventTimestamp(capturedAt);
+    if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+        !Number.isFinite(longitude) || Math.abs(longitude) > 180 ||
+        captured === null || captured < pending.issued - 5000 || captured > now + 5000) {
+      return { error: 'Invalid location or capture time.' };
+    }
+    const result = {
+      id: pending.id,
+      expires: Math.min(now + TRIP_RESULT_MS, state.expires),
+      location: {
+        latitude: Number(latitude.toFixed(3)),
+        longitude: Number(longitude.toFixed(3)),
+        capturedAt: new Date(captured).toISOString(),
+      },
+    };
+    delete state.pending;
+    save();
+    cache.put(TRIP_RESULT_KEY, JSON.stringify(result), Math.ceil((result.expires - now) / 1000));
+    return { accepted: true };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function isValidName(value) {
