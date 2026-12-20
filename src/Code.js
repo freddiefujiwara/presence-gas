@@ -67,6 +67,7 @@ const ACTIONS = ['arrive', 'leave'];
 const NAME_PATTERN = /^[a-zA-Z0-9_.-]{1,32}$/;
 
 export function doGet(e) {
+  if (e && e.parameter && e.parameter.view === 'presence-owner-once') return presenceOwnerPage_();
   const params = (e && e.parameter) || {};
   if (!isAuthorized(params.token)) {
     return createJsonResponse({ error: 'Unauthorized.' });
@@ -86,6 +87,9 @@ export function doPost(e) {
   try {
     body = JSON.parse(contents);
   } catch (err) {
+    body = {};
+  }
+  if (!body || typeof body !== 'object') {
     body = {};
   }
   if (body && typeof body.action === 'string' && body.action.startsWith('trip_')) {
@@ -584,3 +588,152 @@ export function setup() {
   Logger.log('SPREADSHEET_ID=' + props.getProperty('SPREADSHEET_ID'));
   Logger.log('API_TOKEN=' + props.getProperty('API_TOKEN'));
 }
+
+// Owner-only one-time location page, synced from the production project.
+//
+// Production keeps this behind a separate deployment whose access is
+// restricted to the owner ("Only myself"); the device API stays pinned
+// to its existing Anyone-access deployment. The page therefore also
+// fails closed unless every check below passes:
+//
+// - PRESENCE_OWNER_EMAIL / PRESENCE_OWNER_RECIPIENT script properties
+//   name the owner account and the wake-mail recipient. They are
+//   properties, not literals, so no personal address or project /
+//   spreadsheet identifier is committed to this public repository.
+// - PRESENCE_OWNER_SCRIPT_ID pins the one project allowed to serve
+//   the page (a staging copy stays unavailable unless it is set
+//   there on purpose).
+// - Session active and effective users must both be the owner.
+// - PRESENCE_OWNER_ENABLED must be '1' and a one-shot arming window
+//   (PRESENCE_OWNER_ONCE_UNTIL, at most 15 minutes ahead) must be
+//   open before a draft can be produced or a request started.
+// - PRESENCE_OWNER_SPREADSHEET_ID pins the spreadsheet a received
+//   coarse location may be appended to (owner_location_once sheet);
+//   it must equal SPREADSHEET_ID.
+export function presenceOwnerConfig_() {
+  const props = PropertiesService.getScriptProperties();
+  const owner = props.getProperty('PRESENCE_OWNER_EMAIL');
+  const recipient = props.getProperty('PRESENCE_OWNER_RECIPIENT');
+  const scriptId = props.getProperty('PRESENCE_OWNER_SCRIPT_ID');
+  if (!owner || !recipient || !scriptId) return null;
+  if (ScriptApp.getScriptId() !== scriptId ||
+      String(Session.getActiveUser().getEmail()).toLowerCase() !== owner.toLowerCase() ||
+      String(Session.getEffectiveUser().getEmail()).toLowerCase() !== owner.toLowerCase()) return null;
+  return { owner: owner, recipient: recipient, p: props };
+}
+
+export function presenceOwnerPage_() {
+  if (!presenceOwnerConfig_()) return HtmlService.createHtmlOutput('この画面は利用できません。');
+  return HtmlService.createHtmlOutput(PRESENCE_OWNER_PAGE_).setTitle('Presence · 本人専用');
+}
+
+export function presenceOwnerDraft() {
+  const c = presenceOwnerConfig_();
+  if (!c) return { code: 'unavailable' };
+  if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
+  const until = Number(c.p.getProperty('PRESENCE_OWNER_ONCE_UNTIL'));
+  const now = Date.now();
+  if (!(until > now && until <= now + 900000)) return { code: 'not_armed' };
+  const req = c.p.getProperty('TRIP_REQUESTER_TOKEN');
+  const dev = c.p.getProperty('TRIP_DEVICE_TOKEN');
+  const legacy = c.p.getProperty('API_TOKEN');
+  if (!req || !dev || req.length < 32 || dev.length < 32 || req === dev || req === legacy || dev === legacy) {
+    return { code: 'unavailable' };
+  }
+  return {
+    from: c.owner,
+    to: c.recipient,
+    subject: 'Presence-Location: ＜新しい依頼ID＞',
+    body: '本人専用の位置共有を1回依頼します。iPhoneで許可した場合のみ、概略位置と取得時刻を本人専用のスプレッドシートに1件記録します。このメールへの返信は不要です。',
+  };
+}
+
+export function presenceOwnerStart(approved) {
+  const c = presenceOwnerConfig_();
+  if (!c) return { code: 'unavailable' };
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(2000)) return { code: 'busy' };
+  try {
+    const d = presenceOwnerDraft();
+    if (!d.to) return d;
+    if (!approved || ['from', 'to', 'subject', 'body'].some((k) => d[k] !== approved[k])) {
+      return { code: 'approve' };
+    }
+    const r = handleTripLocation({ action: 'trip_request', token: c.p.getProperty('TRIP_REQUESTER_TOKEN') });
+    if (!r || !r.requestId) {
+      return {
+        code: r && r.error === 'Trip sharing is off.' ? 'off'
+          : r && r.error === 'Request already pending.' ? 'busy' : 'unavailable',
+      };
+    }
+    c.p.deleteProperty('PRESENCE_OWNER_ONCE_UNTIL');
+    const cache = CacheService.getScriptCache();
+    const key = 'presence-owner-request:' + r.requestId;
+    cache.put(key, c.owner, 120);
+    try {
+      MailApp.sendEmail(d.to, 'Presence-Location: ' + r.requestId, d.body);
+    } catch (_) {
+      cache.remove(key);
+      return { code: 'send_unknown' };
+    }
+    return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+export function presenceOwnerResult(id) {
+  const c = presenceOwnerConfig_();
+  if (!c || c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1' || typeof id !== 'string' ||
+      !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return { code: 'unavailable' };
+  const cache = CacheService.getScriptCache();
+  const key = 'presence-owner-request:' + id;
+  if (cache.get(key) !== c.owner) return { code: 'unavailable' };
+  const r = handleTripLocation({
+    action: 'trip_result',
+    token: c.p.getProperty('TRIP_REQUESTER_TOKEN'),
+    requestId: id,
+  });
+  if (!r || r.error) return { code: 'unavailable' };
+  if (!r.location) return { code: 'waiting' };
+  cache.remove(key);
+  const p = r.location;
+  if (!Number.isFinite(p.latitude) || !Number.isFinite(p.longitude) || Math.abs(p.latitude) > 90 ||
+      Math.abs(p.longitude) > 180 || (p.latitude === 0 && p.longitude === 0) ||
+      !Number.isFinite(Date.parse(p.capturedAt))) return { code: 'unexpected' };
+  const latitude = p.latitude.toFixed(3);
+  const longitude = p.longitude.toFixed(3);
+  try {
+    if (!presenceOwnerSave_(c.p, p.capturedAt, Number(latitude), Number(longitude))) {
+      return { code: 'save_failed' };
+    }
+  } catch (_) {
+    return { code: 'save_failed' };
+  }
+  return { code: 'received', latitude: latitude, longitude: longitude, capturedAt: p.capturedAt };
+}
+
+export function presenceOwnerSave_(props, capturedAt, latitude, longitude) {
+  const id = props.getProperty('SPREADSHEET_ID');
+  const pinned = props.getProperty('PRESENCE_OWNER_SPREADSHEET_ID');
+  if (!pinned || id !== pinned) return false;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return false;
+  try {
+    const book = SpreadsheetApp.openById(id);
+    const tabName = 'owner_location_once';
+    const sheet = book.getSheetByName(tabName) || book.insertSheet(tabName);
+    const header = ['取得時刻 (UTC)', '緯度（概略）', '経度（概略）'];
+    const n = sheet.getLastRow();
+    if (!n) sheet.getRange(1, 1, 1, 3).setValues([header]);
+    else if (sheet.getLastColumn() !== 3 ||
+        sheet.getRange(1, 1, 1, 3).getValues()[0].some((v, i) => v !== header[i])) return false;
+    sheet.appendRow([capturedAt, latitude, longitude]);
+    SpreadsheetApp.flush();
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+export const PRESENCE_OWNER_PAGE_ = "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><style>body{margin:0;background:#f5f9fc;color:#182e41;font:1rem/1.6 system-ui,sans-serif}main{max-width:38rem;margin:auto;padding:2rem 1.25rem}section,dialog{margin-top:1.5rem;padding:1.25rem;background:white;border:1px solid #cbd9e2;border-radius:1rem}dialog{max-width:30rem;color:#182e41}button{padding:.65rem 1rem;border:1px solid #cbd9e2;border-radius:.5rem;color:#fff;background:#164768;font:inherit}button:disabled{color:#43586a;background:#eef1f4}h1,h2{line-height:1.25}small{color:#43586a}pre{white-space:pre-wrap;overflow-wrap:anywhere}dialog::backdrop{background:#102435a0}</style></head><body><main><small>本人専用 · 位置共有1回</small><h1>Presence</h1><section aria-labelledby=\"status\"><h2 id=\"status\" role=\"status\">準備を確認中です</h2><p id=\"detail\">iPhoneで許可した場合のみ、概略位置と取得時刻を表示します。</p><p id=\"location\" hidden></p><button id=\"request\" type=\"button\" disabled>取得を依頼</button></section><p><small>iPhoneで許可した場合、取得時刻と概略位置を presence-events-sheet の owner_location_once に1件記録します。メールは下書き確認後に1通だけ送ります。</small></p><dialog id=\"review\"><h2>メールの下書き</h2><pre id=\"draft\"></pre><button id=\"send\" type=\"button\">この内容で1通送信</button> <button id=\"cancel\" type=\"button\">キャンセル</button></dialog></main><script>(function(){\nvar el=function(i){return document.getElementById(i);}, b=el('request'), r=el('review'), l=el('location'), d=null,t=null;\nvar messages={disabled:'位置取得は無効です',not_armed:'1回分の許可を待っています',off:'iPhoneの共有モードがオフです',busy:'別の依頼が処理中です',unavailable:'接続を確認してください',approve:'下書きを確認し直してください',send_unknown:'メール送信を確認できませんでした',unexpected:'有効な位置データを受け取れませんでした',save_failed:'位置は受信しましたが、シートへの記録を確認できませんでした',expired:'返信の期限が切れました'};\nfunction rpc(name,arg){return new Promise(function(resolve,reject){var runner=google.script.run.withSuccessHandler(resolve).withFailureHandler(reject);runner[name](arg);});}\nfunction state(code){el('status').textContent=messages[code]||messages.unavailable;el('detail').textContent=code==='send_unknown'?'自動では再送しません。':code==='disabled'?'現在、メール送信も位置取得も行いません。':'新しい依頼には1回分の許可が必要です。';b.disabled=(code==='disabled'||code==='unavailable');}\nfunction clear(){clearTimeout(t);l.hidden=true;l.textContent='';b.textContent='取得を依頼';}\nwindow.addEventListener('pagehide',clear);\nasync function prepare(show){try{var x=await rpc('presenceOwnerDraft');if(!x.to){state(x.code);return;}b.disabled=false;el('status').textContent='1回だけ依頼できます'; if(!show)return;d=x;el('draft').textContent='差出人: '+x.from+'\\n宛先: '+x.to+'\\n件名: '+x.subject+'\\n\\n'+x.body;r.showModal();}catch(_){state('unavailable');}}\nb.onclick=function(){if(!l.hidden){clear();state('not_armed');return;}prepare(true);};\nel('cancel').onclick=function(){d=null;r.close();};r.addEventListener('close',function(){d=null;});\nel('send').onclick=async function(){if(!d)return;var approved=d;d=null;r.close();b.disabled=true;el('status').textContent='送信中です';var x;try{x=await rpc('presenceOwnerStart',approved);}catch(_){state('send_unknown');return;}if(x.code!=='waiting'){state(x.code);return;}var end=Date.parse(x.expiresAt);if(!Number.isFinite(end)){state('unavailable');return;}el('status').textContent='iPhoneからの返信を待っています';el('detail').textContent='追加のメールは送りません。';while(Date.now()<=end){var a;try{a=await rpc('presenceOwnerResult',x.requestId);}catch(_){state('unavailable');return;}if(a.code==='received'){var time=new Date(a.capturedAt);el('status').textContent='概略位置をシートに記録しました';el('detail').textContent='取得時刻：'+time.toLocaleTimeString('ja-JP',{timeZone:'Asia/Tokyo'})+'（日本時間）';l.textContent='緯度 '+a.latitude+'° ／ 経度 '+a.longitude+'°';l.hidden=false;b.textContent='表示を消す';b.disabled=false;t=setTimeout(function(){clear();state('not_armed');},90000);return;}if(a.code!=='waiting'){state(a.code);return;}await new Promise(function(done){setTimeout(done,1500);});}state('expired');};\nprepare(false);\n})();</script></body></html>";

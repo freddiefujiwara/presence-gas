@@ -15,8 +15,8 @@ const build = ({
   fsModule.mkdirSync(distDir, { recursive: true });
   const source = fsModule.readFileSync(srcPath, "utf8");
   const compiled = source
-    .replace(/^export\s+/gm, "")
-    .replace(/^export\s*\{[^}]*\};?\s*$/gm, "");
+    .replace(/^export\s*\{[^}]*\};?\s*$/gm, "")
+    .replace(/^export\s+/gm, "");
   fsModule.writeFileSync(distPath, compiled);
   fsModule.copyFileSync(appsscriptPath, distManifestPath);
 };
