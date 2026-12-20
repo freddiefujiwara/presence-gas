@@ -29,7 +29,7 @@ All actions below use JSON POST to the existing web-app URL with
    two minutes). Only then may the client send an email to the opted-in
    iPhone account with a fixed subject prefix and the request ID in the
    subject. The trip API itself sends no email; the owner page below is the
-only mail sender.
+only mail sender, and it sends through gmail-gas (see below).
 3. **Wake:** in Shortcuts, make an Email automation for the designated
    account, sender and subject prefix. Enable immediate execution if
    available. Extract the ID from the incoming subject. The email is only a
@@ -77,16 +77,34 @@ in the production project (values are never committed here):
 - `PRESENCE_OWNER_SPREADSHEET_ID` — pins the spreadsheet a received
   coarse location is appended to (`owner_location_once` sheet); it
   must equal `SPREADSHEET_ID`.
+- `GMAIL_GAS_URL` — the gmail-gas `/exec` URL the wake mail is sent
+  through (its existing `bridge_send` action; no new gmail-gas
+  endpoint is added for this).
+- `GMAIL_GAS_TOKEN` — the value of gmail-gas's `API_TOKEN` script
+  property, which `bridge_send` requires. Keep it in script
+  properties only, never in this repository.
 
 Flow: the owner reviews the exact mail draft in a dialog, approves
 it, and only then does the page create a `trip_request`, disarm the
 one-shot window, and send exactly one wake mail carrying the
-request ID in the subject. The page polls `presenceOwnerResult`,
-which consumes the one coarse result, appends one row (capture time,
-coarse latitude/longitude) to `owner_location_once`, and shows it
-briefly. A mail failure is reported as `send_unknown` and never
-retried automatically. The manifest therefore also declares the
-`userinfo.email` and `script.send_mail` OAuth scopes.
+request ID in the subject. The mail goes through gmail-gas's
+`bridge_send` action, not MailApp, so this project needs no mail
+scope; gmail-gas must have `BRIDGE_MODE=live` for the send to be
+accepted. The page polls `presenceOwnerResult`, which consumes the
+one coarse result, appends one row (capture time, coarse
+latitude/longitude) to `owner_location_once`, and shows it briefly.
+A mail failure — including a gmail-gas response that does not
+confirm the send — is reported as `send_unknown` and never retried
+automatically. The manifest therefore declares the `userinfo.email`
+OAuth scope (and `script.external_request` for the gmail-gas call),
+but no `script.send_mail` scope.
+
+Deploying a change to this page takes one extra step: CI updates
+the device-API deployment on merge to main, but the owner page runs
+on its own pinned deployment version, so update that deployment to
+the new version in the Apps Script editor before the page picks the
+change up. Set `GMAIL_GAS_URL` / `GMAIL_GAS_TOKEN` in production
+first; without them the page fails closed at the draft step.
 
 Before merging a change that touches this page, set the properties
 above in production; without them the page simply stays unavailable

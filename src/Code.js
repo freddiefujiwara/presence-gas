@@ -610,6 +610,11 @@ export function setup() {
 // - PRESENCE_OWNER_SPREADSHEET_ID pins the spreadsheet a received
 //   coarse location may be appended to (owner_location_once sheet);
 //   it must equal SPREADSHEET_ID.
+// - The wake mail is not sent from this project: it goes through
+//   gmail-gas's existing bridge_send action, so this project needs
+//   no mail scope. GMAIL_GAS_URL is the gmail-gas /exec URL and
+//   GMAIL_GAS_TOKEN is the value of gmail-gas's API_TOKEN script
+//   property; both stay in script properties, never in this repo.
 export function presenceOwnerConfig_() {
   const props = PropertiesService.getScriptProperties();
   const owner = props.getProperty('PRESENCE_OWNER_EMAIL');
@@ -638,6 +643,11 @@ export function presenceOwnerDraft() {
   const dev = c.p.getProperty('TRIP_DEVICE_TOKEN');
   const legacy = c.p.getProperty('API_TOKEN');
   if (!req || !dev || req.length < 32 || dev.length < 32 || req === dev || req === legacy || dev === legacy) {
+    return { code: 'unavailable' };
+  }
+  const gmailUrl = c.p.getProperty('GMAIL_GAS_URL');
+  const gmailToken = c.p.getProperty('GMAIL_GAS_TOKEN');
+  if (!gmailUrl || !gmailToken || gmailToken.length < 32 || gmailToken.length > 512) {
     return { code: 'unavailable' };
   }
   return {
@@ -671,7 +681,7 @@ export function presenceOwnerStart(approved) {
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, 120);
     try {
-      MailApp.sendEmail(d.to, 'Presence-Location: ' + r.requestId, d.body);
+      presenceOwnerSendWake_(c.p, d.to, 'Presence-Location: ' + r.requestId, d.body);
     } catch (_) {
       cache.remove(key);
       return { code: 'send_unknown' };
@@ -679,6 +689,35 @@ export function presenceOwnerStart(approved) {
     return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
   } finally {
     lock.releaseLock();
+  }
+}
+
+/**
+ * Sends the one wake mail through gmail-gas's existing bridge_send
+ * action instead of MailApp, so this project holds no mail scope
+ * and Gmail stays touched by gmail-gas alone. bridge_send needs a
+ * locator id/round; the subject carries the request ID exactly as
+ * before. Throws unless gmail-gas confirms the send, so the caller
+ * reports send_unknown and never retries on its own.
+ */
+export function presenceOwnerSendWake_(props, to, subject, body) {
+  const response = UrlFetchApp.fetch(props.getProperty('GMAIL_GAS_URL'), {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({
+      action: 'bridge_send',
+      token: props.getProperty('GMAIL_GAS_TOKEN'),
+      id: 'presence-owner-once',
+      round: 1,
+      to: to,
+      subject: subject,
+      message: body,
+    }),
+    muteHttpExceptions: true,
+  });
+  const result = JSON.parse(response.getContentText());
+  if (!result || result.ok !== true || result.sent !== true) {
+    throw new Error('gmail-gas did not confirm the wake mail send');
   }
 }
 
