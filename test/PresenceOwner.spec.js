@@ -16,6 +16,7 @@ let scriptId;
 let userLockOk;
 let scriptLockOk;
 let mailError;
+let mailResponse;
 let sheet;
 let book;
 let nextUuid;
@@ -50,6 +51,8 @@ beforeEach(() => {
     PRESENCE_OWNER_ONCE_UNTIL: String(TIME + 10 * 60 * 1000),
     TRIP_DEVICE_TOKEN: 'device-dummy-token-0123456789abcdef',
     TRIP_REQUESTER_TOKEN: 'requester-dummy-token-0123456789ab',
+    GMAIL_GAS_URL: 'https://script.example.com/exec',
+    GMAIL_GAS_TOKEN: 'gmail-dummy-token-0123456789abcdef',
   };
   cache = new Map();
   activeEmail = OWNER;
@@ -58,6 +61,7 @@ beforeEach(() => {
   userLockOk = true;
   scriptLockOk = true;
   mailError = null;
+  mailResponse = { ok: true, sent: true };
   sheet = makeOwnerSheet();
   book = {
     getSheetByName: vi.fn(() => sheet),
@@ -105,8 +109,14 @@ beforeEach(() => {
       releaseLock: vi.fn(),
     }),
   });
-  vi.stubGlobal('MailApp', {
-    sendEmail: vi.fn(() => { if (mailError) throw mailError; }),
+  vi.stubGlobal('UrlFetchApp', {
+    fetch: vi.fn(() => {
+      if (mailError) throw mailError;
+      return {
+        getContentText: () => (typeof mailResponse === 'string'
+          ? mailResponse : JSON.stringify(mailResponse)),
+      };
+    }),
   });
   vi.stubGlobal('SpreadsheetApp', {
     openById: vi.fn(() => book),
@@ -221,6 +231,20 @@ describe('presenceOwnerDraft', () => {
       expect(Code.presenceOwnerDraft()).toEqual({ code: 'unavailable' });
     }
   });
+
+  it('requires the gmail-gas wake-mail route to be configured', () => {
+    const good = { ...props };
+    const cases = [
+      { GMAIL_GAS_URL: undefined },
+      { GMAIL_GAS_TOKEN: undefined },
+      { GMAIL_GAS_TOKEN: 'short' },
+      { GMAIL_GAS_TOKEN: 'x'.repeat(513) },
+    ];
+    for (const patch of cases) {
+      props = { ...good, ...patch };
+      expect(Code.presenceOwnerDraft()).toEqual({ code: 'unavailable' });
+    }
+  });
 });
 
 describe('presenceOwnerStart', () => {
@@ -234,10 +258,21 @@ describe('presenceOwnerStart', () => {
     expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeUndefined();
     expect(cache.get(`presence-owner-request:${REQUEST_ID}`))
       .toEqual({ value: OWNER, ttl: 120 });
-    expect(global.MailApp.sendEmail).toHaveBeenCalledTimes(1);
-    expect(global.MailApp.sendEmail).toHaveBeenCalledWith(
-      RECIPIENT, `Presence-Location: ${REQUEST_ID}`, draft.body,
-    );
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    const [url, options] = global.UrlFetchApp.fetch.mock.calls[0];
+    expect(url).toBe(props.GMAIL_GAS_URL);
+    expect(options.method).toBe('post');
+    expect(options.contentType).toBe('application/json');
+    expect(options.muteHttpExceptions).toBe(true);
+    expect(JSON.parse(options.payload)).toEqual({
+      action: 'bridge_send',
+      token: props.GMAIL_GAS_TOKEN,
+      id: 'presence-owner-once',
+      round: 1,
+      to: RECIPIENT,
+      subject: `Presence-Location: ${REQUEST_ID}`,
+      message: draft.body,
+    });
   });
 
   it('fails closed for non-owners and a busy user lock', () => {
@@ -246,7 +281,7 @@ describe('presenceOwnerStart', () => {
     activeEmail = OWNER;
     userLockOk = false;
     expect(Code.presenceOwnerStart({})).toEqual({ code: 'busy' });
-    expect(global.MailApp.sendEmail).not.toHaveBeenCalled();
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('passes draft gate codes through', () => {
@@ -265,7 +300,7 @@ describe('presenceOwnerStart', () => {
       expect(Code.presenceOwnerStart({ ...draft, [key]: 'changed' }))
         .toEqual({ code: 'approve' });
     }
-    expect(global.MailApp.sendEmail).not.toHaveBeenCalled();
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
     expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeDefined();
   });
 
@@ -286,7 +321,7 @@ describe('presenceOwnerStart', () => {
     scriptLockOk = false;
     expect(Code.presenceOwnerStart(Code.presenceOwnerDraft()))
       .toEqual({ code: 'unavailable' });
-    expect(global.MailApp.sendEmail).not.toHaveBeenCalled();
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('does not resend when the mail outcome is unknown', () => {
@@ -296,6 +331,33 @@ describe('presenceOwnerStart', () => {
       .toEqual({ code: 'send_unknown' });
     expect(cache.has(`presence-owner-request:${REQUEST_ID}`)).toBe(false);
     expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeUndefined();
+  });
+
+  it('treats an unconfirmed gmail-gas response as send_unknown', () => {
+    device('trip_start');
+    mailResponse = { ok: false };
+    expect(Code.presenceOwnerStart(Code.presenceOwnerDraft()))
+      .toEqual({ code: 'send_unknown' });
+    expect(cache.has(`presence-owner-request:${REQUEST_ID}`)).toBe(false);
+  });
+});
+
+describe('presenceOwnerSendWake_', () => {
+  const send = () => Code.presenceOwnerSendWake_(
+    PropertiesService.getScriptProperties(), RECIPIENT, 'Subject', 'Body',
+  );
+
+  it('accepts only a confirmed gmail-gas send', () => {
+    expect(() => send()).not.toThrow();
+    for (const response of [
+      { ok: true, sent: false },
+      { ok: false, sent: true },
+      'null',
+      'not json',
+    ]) {
+      mailResponse = response;
+      expect(() => send()).toThrow();
+    }
   });
 });
 
