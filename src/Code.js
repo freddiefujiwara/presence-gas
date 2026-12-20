@@ -57,6 +57,19 @@
  *
  * Run setup() once from the editor: it creates the spreadsheet and
  * generates API_TOKEN, logging both so they can be copied.
+ *
+ * Owner API for the /presence frontend (a separate GitHub Pages
+ * repository; this project serves no HTML): the frontend exchanges a
+ * Google ID token for a 30-day owner session
+ * (GET ?action=exchange_session&id_token=...), can issue or revoke a
+ * one-month magic-link share token (GET ?action=issue_share /
+ * revoke_share, owner session required), revoke its own session
+ * (GET ?action=revoke_session), and call the one-time location flow
+ * with POST JSON actions presence_owner_draft / presence_owner_start /
+ * presence_owner_result carrying a session_token or share_token.
+ * API_TOKEN never authorizes these owner actions. Session and share
+ * tokens are stored only as SHA-256 hashes (owner_sessions /
+ * share_sessions sheets in the presence spreadsheet).
  */
 
 const SHEET_NAME = 'events';
@@ -67,8 +80,21 @@ const ACTIONS = ['arrive', 'leave'];
 const NAME_PATTERN = /^[a-zA-Z0-9_.-]{1,32}$/;
 
 export function doGet(e) {
-  if (e && e.parameter && e.parameter.view === 'presence-owner-once') return presenceOwnerPage_();
   const params = (e && e.parameter) || {};
+  if (params.action === 'exchange_session') {
+    return createJsonResponse(exchangeSession_(params.id_token));
+  }
+  if (params.action === 'issue_share' || params.action === 'revoke_share') {
+    if (!validateOwnerToken_(params.session_token)) {
+      return createJsonResponse({ status: 401, error: 'unauthorized' });
+    }
+    return createJsonResponse(
+      params.action === 'issue_share' ? issueShareSession_() : revokeShareSession_()
+    );
+  }
+  if (params.action === 'revoke_session') {
+    return createJsonResponse(revokeOwnerSession_(params.session_token));
+  }
   if (!isAuthorized(params.token)) {
     return createJsonResponse({ error: 'Unauthorized.' });
   }
@@ -94,6 +120,9 @@ export function doPost(e) {
   }
   if (body && typeof body.action === 'string' && body.action.startsWith('trip_')) {
     return createJsonResponse(handleTripLocation(body));
+  }
+  if (body && PRESENCE_OWNER_ACTIONS.includes(body.action)) {
+    return createJsonResponse(handlePresenceOwnerAction_(body));
   }
   if (!isAuthorized(body.token)) {
     return createJsonResponse({ error: 'Unauthorized.' });
@@ -589,21 +618,238 @@ export function setup() {
   Logger.log('API_TOKEN=' + props.getProperty('API_TOKEN'));
 }
 
-// Owner-only one-time location page, synced from the production project.
+// --- Owner sessions and share sessions (for the /presence frontend) ---
+// Same scheme as health-gas: a Google ID token is exchanged for a
+// 30-day owner session, and the owner can issue a one-month
+// magic-link share token. Only SHA-256 hashes are stored, in the
+// owner_sessions / share_sessions sheets of the presence
+// spreadsheet, which double as an audit log. Raw tokens are never
+// stored or logged. Owner sessions coexist across devices (issuing a
+// new one does not revoke the others); share sessions are single:
+// reissuing revokes the previous link.
 //
-// Production keeps this behind a separate deployment whose access is
-// restricted to the owner ("Only myself"); the device API stays pinned
-// to its existing Anyone-access deployment. The page therefore also
-// fails closed unless every check below passes:
+// Script properties required for the exchange:
+//   AVAILABLE_GMAILS: comma-separated emails allowed to sign in
+//   GOOGLE_OAUTH_CLIENT_ID: OAuth client ID used to verify ID tokens
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
+const SESSION_HEADERS = [
+  'token_hash',
+  'issued_at',
+  'expires_at',
+  'revoked_at',
+  'access_count',
+  'last_accessed_at',
+];
+const OWNER_SHEET_NAME = 'owner_sessions';
+const SHARE_SHEET_NAME = 'share_sessions';
+
+function getSessionSheet_(sheetName) {
+  const id = PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');
+  if (!id) {
+    return null;
+  }
+  const spreadsheet = SpreadsheetApp.openById(id);
+  let sheet = spreadsheet.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(sheetName);
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(SESSION_HEADERS);
+  }
+  return sheet;
+}
+
+function hashSessionToken_(token) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(token))
+    .map((byte) => ((byte % 256) + 256) % 256)
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function readSessionRows_(sheetName) {
+  const sheet = getSessionSheet_(sheetName);
+  const values = sheet ? sheet.getDataRange().getValues() : [];
+  return { sheet: sheet, values: values };
+}
+
+function sessionCellIso_(value) {
+  if (!value) {
+    return '';
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  return String(value);
+}
+
+function revokeActiveSessions_(sheetName, nowIso) {
+  const rows = readSessionRows_(sheetName);
+  rows.values.forEach((row, index) => {
+    if (index === 0) {
+      return;
+    }
+    const revokedAt = sessionCellIso_(row[3]);
+    const expiresAt = sessionCellIso_(row[2]);
+    if (!revokedAt && expiresAt && expiresAt > nowIso) {
+      rows.sheet.getRange(index + 1, 4).setValue(nowIso);
+    }
+  });
+}
+
+function issueSession_(sheetName, tokenKey, revokePrevious) {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresIso = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000).toISOString();
+  if (revokePrevious) {
+    revokeActiveSessions_(sheetName, nowIso);
+  }
+  const sheet = getSessionSheet_(sheetName);
+  if (!sheet) {
+    throw new Error('not set up: SPREADSHEET_ID is missing');
+  }
+  const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  sheet.appendRow([hashSessionToken_(token), nowIso, expiresIso, '', 0, '']);
+  const result = { expires_at: expiresIso, ttl_seconds: SESSION_TTL_SECONDS };
+  result[tokenKey] = token;
+  return result;
+}
+
+function validateSessionToken_(sheetName, token) {
+  if (!token) {
+    return null;
+  }
+  const hash = hashSessionToken_(token);
+  const rows = readSessionRows_(sheetName);
+  const nowIso = new Date().toISOString();
+  for (let index = 1; index < rows.values.length; index += 1) {
+    const row = rows.values[index];
+    if (row[0] !== hash) {
+      continue;
+    }
+    if (sessionCellIso_(row[3])) {
+      return null;
+    }
+    const expiresAt = sessionCellIso_(row[2]);
+    if (!expiresAt || expiresAt <= nowIso) {
+      return null;
+    }
+    rows.sheet.getRange(index + 1, 5).setValue(Number(row[4] || 0) + 1);
+    rows.sheet.getRange(index + 1, 6).setValue(nowIso);
+    return { expires_at: expiresAt };
+  }
+  return null;
+}
+
+function validateOwnerToken_(token) {
+  return validateSessionToken_(OWNER_SHEET_NAME, token);
+}
+
+function validateShareToken_(token) {
+  return validateSessionToken_(SHARE_SHEET_NAME, token);
+}
+
+function issueShareSession_() {
+  return issueSession_(SHARE_SHEET_NAME, 'share_token', true);
+}
+
+function revokeShareSession_() {
+  revokeActiveSessions_(SHARE_SHEET_NAME, new Date().toISOString());
+  return { revoked: true };
+}
+
+function revokeOwnerSession_(token) {
+  if (token) {
+    const hash = hashSessionToken_(token);
+    const rows = readSessionRows_(OWNER_SHEET_NAME);
+    const nowIso = new Date().toISOString();
+    rows.values.forEach((row, index) => {
+      if (index > 0 && row[0] === hash && !sessionCellIso_(row[3])) {
+        rows.sheet.getRange(index + 1, 4).setValue(nowIso);
+      }
+    });
+  }
+  return { revoked: true };
+}
+
+function getAllowedEmails_() {
+  const raw = PropertiesService.getScriptProperties().getProperty('AVAILABLE_GMAILS') || '';
+  return raw
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => value);
+}
+
+function verifyGoogleIdTokenOrThrow_(idToken) {
+  if (!idToken) {
+    throw new Error('missing id token');
+  }
+  const oauthClientId =
+    PropertiesService.getScriptProperties().getProperty('GOOGLE_OAUTH_CLIENT_ID');
+  if (!oauthClientId) {
+    throw new Error('missing GOOGLE_OAUTH_CLIENT_ID');
+  }
+  const response = UrlFetchApp.fetch(
+    'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken),
+    { muteHttpExceptions: true }
+  );
+  if (response.getResponseCode() !== 200) {
+    throw new Error('token verification failed');
+  }
+  const payload = JSON.parse(response.getContentText());
+  const validIssuer =
+    payload.iss === 'accounts.google.com' || payload.iss === 'https://accounts.google.com';
+  if (!validIssuer) {
+    throw new Error('invalid iss');
+  }
+  if (payload.aud !== oauthClientId) {
+    throw new Error('invalid aud');
+  }
+  const expSeconds = Number(payload.exp || 0);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(expSeconds) || expSeconds <= nowSeconds) {
+    throw new Error('token expired');
+  }
+  const emailVerified = payload.email_verified === true || payload.email_verified === 'true';
+  if (!emailVerified) {
+    throw new Error('email not verified');
+  }
+  const email = String(payload.email || '').toLowerCase();
+  if (!email) {
+    throw new Error('missing email');
+  }
+  if (!getAllowedEmails_().includes(email)) {
+    throw new Error('forbidden email');
+  }
+  return { email: email, sub: payload.sub };
+}
+
+function exchangeSession_(idToken) {
+  try {
+    verifyGoogleIdTokenOrThrow_(idToken);
+    return issueSession_(OWNER_SHEET_NAME, 'session_token', false);
+  } catch (error) {
+    const message = error.message || 'unauthorized';
+    return { status: message === 'forbidden email' ? 403 : 401, error: message };
+  }
+}
+
+// Owner-only one-time location flow, API only.
+//
+// The frontend lives in the separate /presence GitHub Pages
+// repository; this project serves no HTML and needs no owner-only
+// deployment. Requests arrive as POST JSON presence_owner_* actions
+// authenticated by an owner session token or a share token (see
+// above); API_TOKEN never authorizes them. The flow still fails
+// closed unless every check below passes:
 //
 // - PRESENCE_OWNER_EMAIL / PRESENCE_OWNER_RECIPIENT script properties
-//   name the owner account and the wake-mail recipient. They are
-//   properties, not literals, so no personal address or project /
-//   spreadsheet identifier is committed to this public repository.
-// - PRESENCE_OWNER_SCRIPT_ID pins the one project allowed to serve
-//   the page (a staging copy stays unavailable unless it is set
-//   there on purpose).
-// - Session active and effective users must both be the owner.
+//   name the owner account (the wake-mail sender shown in the draft)
+//   and the wake-mail recipient. They are properties, not literals,
+//   so no personal address or project / spreadsheet identifier is
+//   committed to this public repository.
+// - PRESENCE_OWNER_SCRIPT_ID pins the one project allowed to run the
+//   flow (a staging copy stays unavailable unless staging's own
+//   script ID is set in the staging project's properties on purpose).
 // - PRESENCE_OWNER_ENABLED must be '1' and a one-shot arming window
 //   (PRESENCE_OWNER_ONCE_UNTIL, at most 15 minutes ahead) must be
 //   open before a draft can be produced or a request started.
@@ -615,24 +861,39 @@ export function setup() {
 //   no mail scope. GMAIL_GAS_URL is the gmail-gas /exec URL and
 //   GMAIL_GAS_TOKEN is the value of gmail-gas's API_TOKEN script
 //   property; both stay in script properties, never in this repo.
+const PRESENCE_OWNER_ACTIONS = [
+  'presence_owner_draft',
+  'presence_owner_start',
+  'presence_owner_result',
+];
+
+function handlePresenceOwnerAction_(body) {
+  const authorized =
+    (body.session_token && validateOwnerToken_(body.session_token)) ||
+    (body.share_token && validateShareToken_(body.share_token));
+  if (!authorized) {
+    return { status: 401, error: 'unauthorized' };
+  }
+  if (body.action === 'presence_owner_draft') {
+    return presenceOwnerDraft_();
+  }
+  if (body.action === 'presence_owner_start') {
+    return presenceOwnerStart_(body.approved);
+  }
+  return presenceOwnerResult_(body.requestId);
+}
+
 export function presenceOwnerConfig_() {
   const props = PropertiesService.getScriptProperties();
   const owner = props.getProperty('PRESENCE_OWNER_EMAIL');
   const recipient = props.getProperty('PRESENCE_OWNER_RECIPIENT');
   const scriptId = props.getProperty('PRESENCE_OWNER_SCRIPT_ID');
   if (!owner || !recipient || !scriptId) return null;
-  if (ScriptApp.getScriptId() !== scriptId ||
-      String(Session.getActiveUser().getEmail()).toLowerCase() !== owner.toLowerCase() ||
-      String(Session.getEffectiveUser().getEmail()).toLowerCase() !== owner.toLowerCase()) return null;
+  if (ScriptApp.getScriptId() !== scriptId) return null;
   return { owner: owner, recipient: recipient, p: props };
 }
 
-export function presenceOwnerPage_() {
-  if (!presenceOwnerConfig_()) return HtmlService.createHtmlOutput('この画面は利用できません。');
-  return HtmlService.createHtmlOutput(PRESENCE_OWNER_PAGE_).setTitle('Presence · 本人専用');
-}
-
-export function presenceOwnerDraft() {
+export function presenceOwnerDraft_() {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
@@ -658,13 +919,13 @@ export function presenceOwnerDraft() {
   };
 }
 
-export function presenceOwnerStart(approved) {
+export function presenceOwnerStart_(approved) {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   const lock = LockService.getUserLock();
   if (!lock.tryLock(2000)) return { code: 'busy' };
   try {
-    const d = presenceOwnerDraft();
+    const d = presenceOwnerDraft_();
     if (!d.to) return d;
     if (!approved || ['from', 'to', 'subject', 'body'].some((k) => d[k] !== approved[k])) {
       return { code: 'approve' };
@@ -721,7 +982,7 @@ export function presenceOwnerSendWake_(props, to, subject, body) {
   }
 }
 
-export function presenceOwnerResult(id) {
+export function presenceOwnerResult_(id) {
   const c = presenceOwnerConfig_();
   if (!c || c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1' || typeof id !== 'string' ||
       !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return { code: 'unavailable' };
@@ -774,5 +1035,3 @@ export function presenceOwnerSave_(props, capturedAt, latitude, longitude) {
     lock.releaseLock();
   }
 }
-
-export const PRESENCE_OWNER_PAGE_ = "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><style>body{margin:0;background:#f5f9fc;color:#182e41;font:1rem/1.6 system-ui,sans-serif}main{max-width:38rem;margin:auto;padding:2rem 1.25rem}section,dialog{margin-top:1.5rem;padding:1.25rem;background:white;border:1px solid #cbd9e2;border-radius:1rem}dialog{max-width:30rem;color:#182e41}button{padding:.65rem 1rem;border:1px solid #cbd9e2;border-radius:.5rem;color:#fff;background:#164768;font:inherit}button:disabled{color:#43586a;background:#eef1f4}h1,h2{line-height:1.25}small{color:#43586a}pre{white-space:pre-wrap;overflow-wrap:anywhere}dialog::backdrop{background:#102435a0}</style></head><body><main><small>本人専用 · 位置共有1回</small><h1>Presence</h1><section aria-labelledby=\"status\"><h2 id=\"status\" role=\"status\">準備を確認中です</h2><p id=\"detail\">iPhoneで許可した場合のみ、概略位置と取得時刻を表示します。</p><p id=\"location\" hidden></p><button id=\"request\" type=\"button\" disabled>取得を依頼</button></section><p><small>iPhoneで許可した場合、取得時刻と概略位置を presence-events-sheet の owner_location_once に1件記録します。メールは下書き確認後に1通だけ送ります。</small></p><dialog id=\"review\"><h2>メールの下書き</h2><pre id=\"draft\"></pre><button id=\"send\" type=\"button\">この内容で1通送信</button> <button id=\"cancel\" type=\"button\">キャンセル</button></dialog></main><script>(function(){\nvar el=function(i){return document.getElementById(i);}, b=el('request'), r=el('review'), l=el('location'), d=null,t=null;\nvar messages={disabled:'位置取得は無効です',not_armed:'1回分の許可を待っています',off:'iPhoneの共有モードがオフです',busy:'別の依頼が処理中です',unavailable:'接続を確認してください',approve:'下書きを確認し直してください',send_unknown:'メール送信を確認できませんでした',unexpected:'有効な位置データを受け取れませんでした',save_failed:'位置は受信しましたが、シートへの記録を確認できませんでした',expired:'返信の期限が切れました'};\nfunction rpc(name,arg){return new Promise(function(resolve,reject){var runner=google.script.run.withSuccessHandler(resolve).withFailureHandler(reject);runner[name](arg);});}\nfunction state(code){el('status').textContent=messages[code]||messages.unavailable;el('detail').textContent=code==='send_unknown'?'自動では再送しません。':code==='disabled'?'現在、メール送信も位置取得も行いません。':'新しい依頼には1回分の許可が必要です。';b.disabled=(code==='disabled'||code==='unavailable');}\nfunction clear(){clearTimeout(t);l.hidden=true;l.textContent='';b.textContent='取得を依頼';}\nwindow.addEventListener('pagehide',clear);\nasync function prepare(show){try{var x=await rpc('presenceOwnerDraft');if(!x.to){state(x.code);return;}b.disabled=false;el('status').textContent='1回だけ依頼できます'; if(!show)return;d=x;el('draft').textContent='差出人: '+x.from+'\\n宛先: '+x.to+'\\n件名: '+x.subject+'\\n\\n'+x.body;r.showModal();}catch(_){state('unavailable');}}\nb.onclick=function(){if(!l.hidden){clear();state('not_armed');return;}prepare(true);};\nel('cancel').onclick=function(){d=null;r.close();};r.addEventListener('close',function(){d=null;});\nel('send').onclick=async function(){if(!d)return;var approved=d;d=null;r.close();b.disabled=true;el('status').textContent='送信中です';var x;try{x=await rpc('presenceOwnerStart',approved);}catch(_){state('send_unknown');return;}if(x.code!=='waiting'){state(x.code);return;}var end=Date.parse(x.expiresAt);if(!Number.isFinite(end)){state('unavailable');return;}el('status').textContent='iPhoneからの返信を待っています';el('detail').textContent='追加のメールは送りません。';while(Date.now()<=end){var a;try{a=await rpc('presenceOwnerResult',x.requestId);}catch(_){state('unavailable');return;}if(a.code==='received'){var time=new Date(a.capturedAt);el('status').textContent='概略位置をシートに記録しました';el('detail').textContent='取得時刻：'+time.toLocaleTimeString('ja-JP',{timeZone:'Asia/Tokyo'})+'（日本時間）';l.textContent='緯度 '+a.latitude+'° ／ 経度 '+a.longitude+'°';l.hidden=false;b.textContent='表示を消す';b.disabled=false;t=setTimeout(function(){clear();state('not_armed');},90000);return;}if(a.code!=='waiting'){state(a.code);return;}await new Promise(function(done){setTimeout(done,1500);});}state('expired');};\nprepare(false);\n})();</script></body></html>";

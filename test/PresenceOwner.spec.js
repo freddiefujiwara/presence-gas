@@ -10,8 +10,6 @@ const REQUEST_ID = '123e4567-e89b-12d3-a456-426614174000';
 
 let props;
 let cache;
-let activeEmail;
-let effectiveEmail;
 let scriptId;
 let userLockOk;
 let scriptLockOk;
@@ -55,8 +53,6 @@ beforeEach(() => {
     GMAIL_GAS_TOKEN: 'gmail-dummy-token-0123456789abcdef',
   };
   cache = new Map();
-  activeEmail = OWNER;
-  effectiveEmail = OWNER;
   scriptId = 'dummy-script';
   userLockOk = true;
   scriptLockOk = true;
@@ -79,17 +75,6 @@ beforeEach(() => {
     }),
   });
   vi.stubGlobal('ScriptApp', { getScriptId: () => scriptId });
-  vi.stubGlobal('Session', {
-    getActiveUser: () => ({ getEmail: () => activeEmail }),
-    getEffectiveUser: () => ({ getEmail: () => effectiveEmail }),
-  });
-  vi.stubGlobal('HtmlService', {
-    createHtmlOutput: (html) => ({
-      html,
-      title: null,
-      setTitle(title) { this.title = title; return this; },
-    }),
-  });
   vi.stubGlobal('ContentService', {
     createTextOutput: (text) => ({ text, setMimeType() {} }),
     MimeType: { JSON: 'application/json' },
@@ -133,8 +118,7 @@ afterEach(() => {
 });
 
 describe('presenceOwnerConfig_', () => {
-  it('accepts the owner in either case', () => {
-    activeEmail = 'OWNER@example.com';
+  it('returns the configured owner and recipient', () => {
     const config = Code.presenceOwnerConfig_();
     expect(config.owner).toBe(OWNER);
     expect(config.recipient).toBe(RECIPIENT);
@@ -149,33 +133,18 @@ describe('presenceOwnerConfig_', () => {
     expect(Code.presenceOwnerConfig_()).toBeNull();
   });
 
-  it('fails closed for another project or another user', () => {
+  it('fails closed for another project', () => {
     scriptId = 'other-script';
-    expect(Code.presenceOwnerConfig_()).toBeNull();
-
-    scriptId = 'dummy-script';
-    activeEmail = 'someone@example.com';
-    expect(Code.presenceOwnerConfig_()).toBeNull();
-
-    activeEmail = OWNER;
-    effectiveEmail = '';
     expect(Code.presenceOwnerConfig_()).toBeNull();
   });
 });
 
-describe('owner page via doGet', () => {
-  it('serves the page only to the owner', () => {
-    const page = Code.doGet({ parameter: { view: 'presence-owner-once' } });
-    expect(page.title).toBe('Presence · 本人専用');
-    expect(page.html).toBe(Code.PRESENCE_OWNER_PAGE_);
-    expect(page.html).toContain('presenceOwnerDraft');
-    expect(page.html).toContain('presenceOwnerStart');
-    expect(page.html).toContain('presenceOwnerResult');
-
-    activeEmail = 'someone@example.com';
-    const denied = Code.doGet({ parameter: { view: 'presence-owner-once' } });
-    expect(denied.html).toBe('この画面は利用できません。');
-    expect(denied.title).toBeNull();
+describe('no HTML frontend in this project', () => {
+  it('exports no owner page and treats view as a normal API request', () => {
+    expect(Code.PRESENCE_OWNER_PAGE_).toBeUndefined();
+    expect(Code.presenceOwnerPage_).toBeUndefined();
+    const res = Code.doGet({ parameter: { view: 'presence-owner-once' } });
+    expect(JSON.parse(res.text)).toEqual({ error: 'Unauthorized.' });
   });
 
   it('leaves other views on the normal authenticated API path', () => {
@@ -184,9 +153,9 @@ describe('owner page via doGet', () => {
   });
 });
 
-describe('presenceOwnerDraft', () => {
+describe('presenceOwnerDraft_', () => {
   it('returns the fixed draft while armed', () => {
-    expect(Code.presenceOwnerDraft()).toEqual({
+    expect(Code.presenceOwnerDraft_()).toEqual({
       from: OWNER,
       to: RECIPIENT,
       subject: 'Presence-Location: ＜新しい依頼ID＞',
@@ -195,24 +164,24 @@ describe('presenceOwnerDraft', () => {
   });
 
   it('is unavailable, disabled or not armed outside the gates', () => {
-    activeEmail = 'someone@example.com';
-    expect(Code.presenceOwnerDraft()).toEqual({ code: 'unavailable' });
-    activeEmail = OWNER;
+    scriptId = 'other-script';
+    expect(Code.presenceOwnerDraft_()).toEqual({ code: 'unavailable' });
+    scriptId = 'dummy-script';
 
     props.PRESENCE_OWNER_ENABLED = '0';
-    expect(Code.presenceOwnerDraft()).toEqual({ code: 'disabled' });
+    expect(Code.presenceOwnerDraft_()).toEqual({ code: 'disabled' });
     props.PRESENCE_OWNER_ENABLED = '1';
 
     for (const until of [TIME, TIME - 1, TIME + 900001, 'not-a-number']) {
       props.PRESENCE_OWNER_ONCE_UNTIL = String(until);
-      expect(Code.presenceOwnerDraft()).toEqual({ code: 'not_armed' });
+      expect(Code.presenceOwnerDraft_()).toEqual({ code: 'not_armed' });
     }
     delete props.PRESENCE_OWNER_ONCE_UNTIL;
-    expect(Code.presenceOwnerDraft()).toEqual({ code: 'not_armed' });
+    expect(Code.presenceOwnerDraft_()).toEqual({ code: 'not_armed' });
 
     // The far edge of the arming window is still armed.
     props.PRESENCE_OWNER_ONCE_UNTIL = String(TIME + 900000);
-    expect(Code.presenceOwnerDraft().to).toBe(RECIPIENT);
+    expect(Code.presenceOwnerDraft_().to).toBe(RECIPIENT);
   });
 
   it('requires two long, independent trip tokens', () => {
@@ -228,7 +197,7 @@ describe('presenceOwnerDraft', () => {
     ];
     for (const patch of cases) {
       props = { ...good, ...patch };
-      expect(Code.presenceOwnerDraft()).toEqual({ code: 'unavailable' });
+      expect(Code.presenceOwnerDraft_()).toEqual({ code: 'unavailable' });
     }
   });
 
@@ -242,16 +211,16 @@ describe('presenceOwnerDraft', () => {
     ];
     for (const patch of cases) {
       props = { ...good, ...patch };
-      expect(Code.presenceOwnerDraft()).toEqual({ code: 'unavailable' });
+      expect(Code.presenceOwnerDraft_()).toEqual({ code: 'unavailable' });
     }
   });
 });
 
-describe('presenceOwnerStart', () => {
+describe('presenceOwnerStart_', () => {
   it('starts one request, sends one mail and disarms', () => {
     expect(device('trip_start').active).toBe(true);
-    const draft = Code.presenceOwnerDraft();
-    const started = Code.presenceOwnerStart(draft);
+    const draft = Code.presenceOwnerDraft_();
+    const started = Code.presenceOwnerStart_(draft);
     expect(started.code).toBe('waiting');
     expect(started.requestId).toBe(REQUEST_ID);
     expect(started.expiresAt).toBe(new Date(TIME + 120000).toISOString());
@@ -275,29 +244,29 @@ describe('presenceOwnerStart', () => {
     });
   });
 
-  it('fails closed for non-owners and a busy user lock', () => {
-    activeEmail = 'someone@example.com';
-    expect(Code.presenceOwnerStart({})).toEqual({ code: 'unavailable' });
-    activeEmail = OWNER;
+  it('fails closed for another project and a busy user lock', () => {
+    scriptId = 'other-script';
+    expect(Code.presenceOwnerStart_({})).toEqual({ code: 'unavailable' });
+    scriptId = 'dummy-script';
     userLockOk = false;
-    expect(Code.presenceOwnerStart({})).toEqual({ code: 'busy' });
+    expect(Code.presenceOwnerStart_({})).toEqual({ code: 'busy' });
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('passes draft gate codes through', () => {
     props.PRESENCE_OWNER_ENABLED = '0';
-    expect(Code.presenceOwnerStart({})).toEqual({ code: 'disabled' });
+    expect(Code.presenceOwnerStart_({})).toEqual({ code: 'disabled' });
     props.PRESENCE_OWNER_ENABLED = '1';
     props.PRESENCE_OWNER_ONCE_UNTIL = String(TIME - 1);
-    expect(Code.presenceOwnerStart({})).toEqual({ code: 'not_armed' });
+    expect(Code.presenceOwnerStart_({})).toEqual({ code: 'not_armed' });
   });
 
   it('requires the exact approved draft', () => {
     device('trip_start');
-    const draft = Code.presenceOwnerDraft();
-    expect(Code.presenceOwnerStart()).toEqual({ code: 'approve' });
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_()).toEqual({ code: 'approve' });
     for (const key of ['from', 'to', 'subject', 'body']) {
-      expect(Code.presenceOwnerStart({ ...draft, [key]: 'changed' }))
+      expect(Code.presenceOwnerStart_({ ...draft, [key]: 'changed' }))
         .toEqual({ code: 'approve' });
     }
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
@@ -306,20 +275,20 @@ describe('presenceOwnerStart', () => {
 
   it('maps trip errors to off, busy and unavailable', () => {
     // Sharing never started.
-    expect(Code.presenceOwnerStart(Code.presenceOwnerDraft()))
+    expect(Code.presenceOwnerStart_(Code.presenceOwnerDraft_()))
       .toEqual({ code: 'off' });
 
     // A request is already pending.
     device('trip_start');
     post('trip_request', props.TRIP_REQUESTER_TOKEN);
-    expect(Code.presenceOwnerStart(Code.presenceOwnerDraft()))
+    expect(Code.presenceOwnerStart_(Code.presenceOwnerDraft_()))
       .toEqual({ code: 'busy' });
 
     // The trip lock itself is contended.
     cache.clear();
     device('trip_start');
     scriptLockOk = false;
-    expect(Code.presenceOwnerStart(Code.presenceOwnerDraft()))
+    expect(Code.presenceOwnerStart_(Code.presenceOwnerDraft_()))
       .toEqual({ code: 'unavailable' });
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
@@ -327,7 +296,7 @@ describe('presenceOwnerStart', () => {
   it('does not resend when the mail outcome is unknown', () => {
     device('trip_start');
     mailError = new Error('mail down');
-    expect(Code.presenceOwnerStart(Code.presenceOwnerDraft()))
+    expect(Code.presenceOwnerStart_(Code.presenceOwnerDraft_()))
       .toEqual({ code: 'send_unknown' });
     expect(cache.has(`presence-owner-request:${REQUEST_ID}`)).toBe(false);
     expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeUndefined();
@@ -336,7 +305,7 @@ describe('presenceOwnerStart', () => {
   it('treats an unconfirmed gmail-gas response as send_unknown', () => {
     device('trip_start');
     mailResponse = { ok: false };
-    expect(Code.presenceOwnerStart(Code.presenceOwnerDraft()))
+    expect(Code.presenceOwnerStart_(Code.presenceOwnerDraft_()))
       .toEqual({ code: 'send_unknown' });
     expect(cache.has(`presence-owner-request:${REQUEST_ID}`)).toBe(false);
   });
@@ -361,24 +330,24 @@ describe('presenceOwnerSendWake_', () => {
   });
 });
 
-describe('presenceOwnerResult', () => {
+describe('presenceOwnerResult_', () => {
   const startAndSubmit = () => {
     device('trip_start');
-    const started = Code.presenceOwnerStart(Code.presenceOwnerDraft());
+    const started = Code.presenceOwnerStart_(Code.presenceOwnerDraft_());
     expect(started.code).toBe('waiting');
     return started.requestId;
   };
 
   it('waits, then records one coarse location once', () => {
     const id = startAndSubmit();
-    expect(Code.presenceOwnerResult(id)).toEqual({ code: 'waiting' });
+    expect(Code.presenceOwnerResult_(id)).toEqual({ code: 'waiting' });
 
     const capturedAt = new Date(TIME).toISOString();
     expect(device('trip_submit', {
       requestId: id, latitude: 1.23456, longitude: -2.34567, capturedAt,
     })).toEqual({ accepted: true });
 
-    expect(Code.presenceOwnerResult(id)).toEqual({
+    expect(Code.presenceOwnerResult_(id)).toEqual({
       code: 'received', latitude: '1.235', longitude: '-2.346', capturedAt,
     });
     expect(sheet.rows).toEqual([
@@ -387,33 +356,33 @@ describe('presenceOwnerResult', () => {
     ]);
     expect(global.SpreadsheetApp.flush).toHaveBeenCalled();
     expect(cache.has(`presence-owner-request:${id}`)).toBe(false);
-    expect(Code.presenceOwnerResult(id)).toEqual({ code: 'unavailable' });
+    expect(Code.presenceOwnerResult_(id)).toEqual({ code: 'unavailable' });
   });
 
-  it('rejects non-owners, disabled state and malformed ids', () => {
+  it('rejects another project, disabled state and malformed ids', () => {
     cache.set(`presence-owner-request:${REQUEST_ID}`, { value: OWNER, ttl: 120 });
-    activeEmail = 'someone@example.com';
-    expect(Code.presenceOwnerResult(REQUEST_ID)).toEqual({ code: 'unavailable' });
-    activeEmail = OWNER;
+    scriptId = 'other-script';
+    expect(Code.presenceOwnerResult_(REQUEST_ID)).toEqual({ code: 'unavailable' });
+    scriptId = 'dummy-script';
     props.PRESENCE_OWNER_ENABLED = '0';
-    expect(Code.presenceOwnerResult(REQUEST_ID)).toEqual({ code: 'unavailable' });
+    expect(Code.presenceOwnerResult_(REQUEST_ID)).toEqual({ code: 'unavailable' });
     props.PRESENCE_OWNER_ENABLED = '1';
     for (const id of [undefined, 42, 'not-a-uuid', '']) {
-      expect(Code.presenceOwnerResult(id)).toEqual({ code: 'unavailable' });
+      expect(Code.presenceOwnerResult_(id)).toEqual({ code: 'unavailable' });
     }
   });
 
   it('requires the owner cache entry for the request', () => {
-    expect(Code.presenceOwnerResult(REQUEST_ID)).toEqual({ code: 'unavailable' });
+    expect(Code.presenceOwnerResult_(REQUEST_ID)).toEqual({ code: 'unavailable' });
     cache.set(`presence-owner-request:${REQUEST_ID}`,
       { value: 'someone@example.com', ttl: 120 });
-    expect(Code.presenceOwnerResult(REQUEST_ID)).toEqual({ code: 'unavailable' });
+    expect(Code.presenceOwnerResult_(REQUEST_ID)).toEqual({ code: 'unavailable' });
   });
 
   it('is unavailable when the trip result cannot be read', () => {
     const id = startAndSubmit();
     props.TRIP_DEVICE_TOKEN = props.TRIP_REQUESTER_TOKEN;
-    expect(Code.presenceOwnerResult(id)).toEqual({ code: 'unavailable' });
+    expect(Code.presenceOwnerResult_(id)).toEqual({ code: 'unavailable' });
   });
 
   it('rejects unexpected location payloads without saving', () => {
@@ -435,7 +404,7 @@ describe('presenceOwnerResult', () => {
         value: JSON.stringify({ id: REQUEST_ID, expires: TIME + 90000, location }),
         ttl: 90,
       });
-      expect(Code.presenceOwnerResult(REQUEST_ID)).toEqual({ code: 'unexpected' });
+      expect(Code.presenceOwnerResult_(REQUEST_ID)).toEqual({ code: 'unexpected' });
       expect(sheet.rows).toEqual([]);
     }
   });
@@ -450,7 +419,7 @@ describe('presenceOwnerResult', () => {
     });
     // Pin mismatch: save returns false.
     props.PRESENCE_OWNER_SPREADSHEET_ID = 'another-dummy-sheet';
-    expect(Code.presenceOwnerResult(id)).toEqual({ code: 'save_failed' });
+    expect(Code.presenceOwnerResult_(id)).toEqual({ code: 'save_failed' });
   });
 
   it('reports save_failed when saving throws', () => {
@@ -464,7 +433,7 @@ describe('presenceOwnerResult', () => {
     global.SpreadsheetApp.openById.mockImplementationOnce(() => {
       throw new Error('sheet down');
     });
-    expect(Code.presenceOwnerResult(id)).toEqual({ code: 'save_failed' });
+    expect(Code.presenceOwnerResult_(id)).toEqual({ code: 'save_failed' });
   });
 });
 

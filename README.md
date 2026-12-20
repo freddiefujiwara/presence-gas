@@ -28,7 +28,7 @@ All actions below use JSON POST to the existing web-app URL with
    `trip_request`. If accepted, it gets a `requestId` (valid for at most
    two minutes). Only then may the client send an email to the opted-in
    iPhone account with a fixed subject prefix and the request ID in the
-   subject. The trip API itself sends no email; the owner page below is the
+   subject. The trip API itself sends no email; the owner API below is the
 only mail sender, and it sends through gmail-gas (see below).
 3. **Wake:** in Shortcuts, make an Email automation for the designated
    account, sender and subject prefix. Enable immediate execution if
@@ -53,24 +53,60 @@ settings; local tests do not verify any of those. Do not enable real sharing
 until the owner has approved the setup and tested these states. The recipient
 of a result can retain it separately: don't put coordinates in chat or logs.
 
-### Owner-only one-time location page
+### Owner API for the /presence frontend
 
-Production also serves a本人専用 page at
-`?view=presence-owner-once` on a **separate deployment restricted to
-the owner** ("Only myself"). The device API stays pinned to its
-existing Anyone-access deployment; do not point CI's deployment
-update at the owner deployment, and do not change the manifest
-`webapp.access` away from `ANYONE_ANONYMOUS` for the device API —
-the owner deployment keeps its own pinned version and access.
+The owner frontend lives in the separate `presence` repository and is
+served as GitHub Pages at `/presence` (same look and feel as
+`/health`). This project serves no HTML: there is no owner page, no
+`HtmlService`, and no owner-only deployment is needed anymore. After
+this change is merged and deployed, archive the old owner-only
+deployment in the Apps Script editor.
 
-The page fails closed unless all of these script properties are set
-in the production project (values are never committed here):
+Authentication follows the health-gas scheme. The frontend signs in
+with Google and exchanges the ID token for a 30-day owner session;
+the owner can also issue a one-month magic-link share token.
+Session and share tokens are stored only as SHA-256 hashes in the
+`owner_sessions` / `share_sessions` sheets of the presence
+spreadsheet (`token_hash`, `issued_at`, `expires_at`, `revoked_at`,
+`access_count`, `last_accessed_at`); raw tokens are never stored or
+logged. Owner sessions coexist across devices, while share links are
+single: reissuing one revokes the previous link. `API_TOKEN` never
+authorizes these owner actions.
 
-- `PRESENCE_OWNER_EMAIL` — the only account allowed to use the page
-  (both the active and effective Session users must match it).
+```
+GET ?action=exchange_session&id_token=...
+  -> {"session_token": "...", "expires_at": "...", "ttl_seconds": 2592000}
+     (401 on verification failure, 403 for an email outside the allowlist)
+GET ?action=issue_share&session_token=...
+  -> {"share_token": "...", "expires_at": "...", "ttl_seconds": 2592000}
+GET ?action=revoke_share&session_token=...   -> {"revoked": true}
+GET ?action=revoke_session&session_token=... -> {"revoked": true}
+POST {"action": "presence_owner_draft", "session_token": "..."}
+POST {"action": "presence_owner_start", "share_token": "...",
+      "approved": {"from": "...", "to": "...", "subject": "...", "body": "..."}}
+POST {"action": "presence_owner_result", "session_token": "...",
+      "requestId": "..."}
+```
+
+`issue_share` / `revoke_share` require a valid owner session. The
+`presence_owner_*` actions accept a `session_token` or a
+`share_token`; with neither valid they return
+`{"status": 401, "error": "unauthorized"}`.
+
+The one-time location flow fails closed unless all of these script
+properties are set in the project (values are never committed here):
+
+- `AVAILABLE_GMAILS` — comma-separated emails allowed to sign in
+  (same property name and scheme as health-gas).
+- `GOOGLE_OAUTH_CLIENT_ID` — OAuth client ID used to verify Google
+  ID tokens via tokeninfo (same property name as health-gas).
+- `PRESENCE_OWNER_EMAIL` — the owner account, shown as the wake-mail
+  sender in the draft.
 - `PRESENCE_OWNER_RECIPIENT` — where the one wake mail is sent.
-- `PRESENCE_OWNER_SCRIPT_ID` — pins the one project that may serve
-  the page, so a staging copy stays unavailable.
+- `PRESENCE_OWNER_SCRIPT_ID` — pins the one project that may run the
+  flow. For staging, set the staging project's own script ID in the
+  staging project's properties; without that, staging stays
+  unavailable.
 - `PRESENCE_OWNER_ENABLED` — must be `1`.
 - `PRESENCE_OWNER_ONCE_UNTIL` — one-shot arming deadline (epoch ms,
   at most 15 minutes ahead) required before a draft or request.
@@ -84,31 +120,27 @@ in the production project (values are never committed here):
   property, which `bridge_send` requires. Keep it in script
   properties only, never in this repository.
 
-Flow: the owner reviews the exact mail draft in a dialog, approves
-it, and only then does the page create a `trip_request`, disarm the
-one-shot window, and send exactly one wake mail carrying the
-request ID in the subject. The mail goes through gmail-gas's
-`bridge_send` action, not MailApp, so this project needs no mail
-scope; gmail-gas must have `BRIDGE_MODE=live` for the send to be
-accepted. The page polls `presenceOwnerResult`, which consumes the
-one coarse result, appends one row (capture time, coarse
-latitude/longitude) to `owner_location_once`, and shows it briefly.
-A mail failure — including a gmail-gas response that does not
-confirm the send — is reported as `send_unknown` and never retried
-automatically. The manifest therefore declares the `userinfo.email`
-OAuth scope (and `script.external_request` for the gmail-gas call),
-but no `script.send_mail` scope.
+Flow: the frontend shows the exact mail draft, the owner approves
+it, and only then does `presence_owner_start` create a
+`trip_request`, disarm the one-shot window, and send exactly one
+wake mail carrying the request ID in the subject. The mail goes
+through gmail-gas's `bridge_send` action, not MailApp, so this
+project needs no mail scope; gmail-gas must have `BRIDGE_MODE=live`
+for the send to be accepted. The frontend polls
+`presence_owner_result`, which consumes the one coarse result,
+appends one row (capture time, coarse latitude/longitude) to
+`owner_location_once`, and returns it for brief display. A mail
+failure — including a gmail-gas response that does not confirm the
+send — is reported as `send_unknown` and never retried
+automatically. The manifest therefore declares no `userinfo.email`
+scope (sign-in happens in the frontend; this project only verifies
+ID tokens) and no `script.send_mail` scope.
 
-Deploying a change to this page takes one extra step: CI updates
-the device-API deployment on merge to main, but the owner page runs
-on its own pinned deployment version, so update that deployment to
-the new version in the Apps Script editor before the page picks the
-change up. Set `GMAIL_GAS_URL` / `GMAIL_GAS_TOKEN` in production
-first; without them the page fails closed at the draft step.
-
-Before merging a change that touches this page, set the properties
-above in production; without them the page simply stays unavailable
-(fail closed) while the device API keeps working.
+Before merging a change to this API, set `AVAILABLE_GMAILS` and
+`GOOGLE_OAUTH_CLIENT_ID` in the production project's script
+properties (and confirm the `/presence` frontend is published);
+without them the exchange fails closed while the device API keeps
+working.
 
 ### Arrival and departure history
 
@@ -123,7 +155,9 @@ Rows older than 90 days are pruned on write.
 
 ## API
 
-Every request needs the `API_TOKEN` script property as `token`.
+Device requests need the `API_TOKEN` script property as `token`.
+(The owner API above uses owner session / share tokens instead;
+`API_TOKEN` does not authorize it.)
 
 Write an event:
 
@@ -212,4 +246,9 @@ fails the write, and alarm-gas reconciles with an hourly read.
    spreadsheet and generates `API_TOKEN`, logging both values.
 2. Deploy as a Web App (anonymous access). CI redeploys on push:
    non-main branches go to the staging project, main goes to
-   production.
+   production. A single Anyone-access deployment serves both the
+   device API and the owner API; no owner-only deployment is needed.
+3. For the owner API, set `AVAILABLE_GMAILS`,
+   `GOOGLE_OAUTH_CLIENT_ID` and the `PRESENCE_OWNER_*` /
+   `GMAIL_GAS_*` properties listed above in each project (staging
+   gets its own `PRESENCE_OWNER_SCRIPT_ID`).
