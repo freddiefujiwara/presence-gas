@@ -36,6 +36,14 @@ const post = (action, token, fields = {}) => JSON.parse(
   Code.doPost({ postData: { contents: JSON.stringify({ action, token, ...fields }) } }).text,
 );
 const device = (action, fields) => post(action, props.TRIP_DEVICE_TOKEN, fields);
+// Seed the shared reception entry directly, as presence_reception_open
+// or the iPhone trip_start fallback would leave it.
+const seedReception = (expires = TIME + 10 * 60 * 1000, extra = {}) => {
+  cache.set('trip-location-v1', {
+    value: JSON.stringify({ expires, ...extra }),
+    ttl: Math.ceil((expires - TIME) / 1000),
+  });
+};
 
 beforeEach(() => {
   props = {
@@ -46,7 +54,6 @@ beforeEach(() => {
     PRESENCE_OWNER_RECIPIENT: RECIPIENT,
     PRESENCE_OWNER_SCRIPT_ID: 'dummy-script',
     PRESENCE_OWNER_ENABLED: '1',
-    PRESENCE_OWNER_ONCE_UNTIL: String(TIME + 10 * 60 * 1000),
     TRIP_DEVICE_TOKEN: 'device-dummy-token-0123456789abcdef',
     TRIP_REQUESTER_TOKEN: 'requester-dummy-token-0123456789ab',
     GMAIL_GAS_URL: 'https://script.example.com/exec',
@@ -153,8 +160,196 @@ describe('no HTML frontend in this project', () => {
   });
 });
 
+describe('presenceReception_', () => {
+  const closed = { code: 'closed', active: false, remainingSec: 0 };
+  const openShape = (minutes) => ({
+    code: 'open',
+    active: true,
+    expiresAt: new Date(TIME + minutes * 60 * 1000).toISOString(),
+    remainingSec: minutes * 60,
+  });
+
+  it('opens for 15 minutes by default choice and for 2 hours while out', () => {
+    cache.set('trip-result-v1', { value: '{}', ttl: 90 });
+    expect(Code.presenceReception_('open', 15)).toEqual(openShape(15));
+    expect(JSON.parse(cache.get('trip-location-v1').value))
+      .toEqual({ expires: TIME + 15 * 60 * 1000 });
+    expect(cache.get('trip-location-v1').ttl).toBe(900);
+    // Any unread result from before is dropped.
+    expect(cache.has('trip-result-v1')).toBe(false);
+    // Opening alone fetches no location and sends no mail.
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+
+    expect(Code.presenceReception_('open', 120)).toEqual(openShape(120));
+    expect(JSON.parse(cache.get('trip-location-v1').value))
+      .toEqual({ expires: TIME + 120 * 60 * 1000 });
+    expect(cache.get('trip-location-v1').ttl).toBe(7200);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('reopening replaces the deadline and discards any pending request', () => {
+    seedReception(TIME + 15 * 60 * 1000, {
+      pending: { id: REQUEST_ID, issued: TIME, expires: TIME + 120000 },
+    });
+    vi.setSystemTime(TIME + 60 * 1000);
+    expect(Code.presenceReception_('open', 120)).toEqual({
+      code: 'open',
+      active: true,
+      expiresAt: new Date(TIME + 121 * 60 * 1000).toISOString(),
+      remainingSec: 7200,
+    });
+    expect(JSON.parse(cache.get('trip-location-v1').value))
+      .toEqual({ expires: TIME + 121 * 60 * 1000 });
+    expect(device('trip_check', { requestId: REQUEST_ID }))
+      .toEqual({ error: 'No valid request.' });
+  });
+
+  it('rejects every duration other than 15 or 120 without touching state', () => {
+    expect(Code.presenceReception_('open', 15)).toEqual(openShape(15));
+    for (const duration of [0, 14, 16, 30, 119, 121, -15, '15', '120', null, undefined, NaN]) {
+      expect(Code.presenceReception_('open', duration))
+        .toEqual({ code: 'invalid_duration' });
+      expect(JSON.parse(cache.get('trip-location-v1').value))
+        .toEqual({ expires: TIME + 15 * 60 * 1000 });
+    }
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('reports status with the remaining seconds, rounding up', () => {
+    expect(Code.presenceReception_('status')).toEqual(closed);
+    expect(Code.presenceReception_('open', 15)).toEqual(openShape(15));
+    vi.setSystemTime(TIME + 61500);
+    expect(Code.presenceReception_('status')).toEqual({
+      code: 'open',
+      active: true,
+      expiresAt: new Date(TIME + 15 * 60 * 1000).toISOString(),
+      remainingSec: 839,
+    });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('reports an expired reception as closed and erases it', () => {
+    for (const expires of [TIME, TIME - 1]) {
+      seedReception(expires);
+      cache.set('trip-result-v1', { value: '{}', ttl: 90 });
+      expect(Code.presenceReception_('status')).toEqual(closed);
+      expect(cache.has('trip-location-v1')).toBe(false);
+      expect(cache.has('trip-result-v1')).toBe(false);
+    }
+    // Expiry in the middle of an open reception behaves the same.
+    expect(Code.presenceReception_('open', 15).code).toBe('open');
+    vi.setSystemTime(TIME + 15 * 60 * 1000);
+    expect(Code.presenceReception_('status')).toEqual(closed);
+    expect(cache.size).toBe(0);
+  });
+
+  it('closes at once, erasing pending state and any unread result', () => {
+    expect(Code.presenceReception_('open', 120).code).toBe('open');
+    const { requestId } = post('trip_request', props.TRIP_REQUESTER_TOKEN);
+    cache.set('trip-result-v1', { value: '{}', ttl: 90 });
+    expect(Code.presenceReception_('close')).toEqual(closed);
+    expect(cache.size).toBe(0);
+    expect(Code.presenceReception_('status')).toEqual(closed);
+    expect(device('trip_check', { requestId }))
+      .toEqual({ error: 'Trip sharing is off.' });
+    // Closing an already closed reception is a no-op success.
+    expect(Code.presenceReception_('close')).toEqual(closed);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on config, disabled and token problems for every action', () => {
+    seedReception();
+    const seeded = cache.get('trip-location-v1').value;
+
+    scriptId = 'other-script';
+    for (const [action, duration] of [['status'], ['open', 15], ['close']]) {
+      expect(Code.presenceReception_(action, duration))
+        .toEqual({ code: 'unavailable' });
+    }
+    // Config problems take precedence over an invalid duration.
+    expect(Code.presenceReception_('open', 30)).toEqual({ code: 'unavailable' });
+    scriptId = 'dummy-script';
+
+    props.PRESENCE_OWNER_ENABLED = '0';
+    for (const [action, duration] of [['status'], ['open', 120], ['close']]) {
+      expect(Code.presenceReception_(action, duration))
+        .toEqual({ code: 'disabled' });
+    }
+    delete props.PRESENCE_OWNER_ENABLED;
+    expect(Code.presenceReception_('status')).toEqual({ code: 'disabled' });
+    props.PRESENCE_OWNER_ENABLED = '1';
+
+    const good = { ...props };
+    for (const patch of [
+      { TRIP_REQUESTER_TOKEN: 'short' },
+      { TRIP_DEVICE_TOKEN: undefined },
+      { GMAIL_GAS_URL: undefined },
+      { GMAIL_GAS_TOKEN: 'short' },
+    ]) {
+      props = { ...good, ...patch };
+      for (const [action, duration] of [['status'], ['open', 15], ['close']]) {
+        expect(Code.presenceReception_(action, duration))
+          .toEqual({ code: 'unavailable' });
+      }
+    }
+    props = good;
+
+    // None of the failed calls opened, extended or closed anything.
+    expect(cache.get('trip-location-v1').value).toBe(seeded);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('reports busy when the script lock is contended, without touching state', () => {
+    seedReception();
+    scriptLockOk = false;
+    for (const [action, duration] of [['status'], ['open', 120], ['close']]) {
+      expect(Code.presenceReception_(action, duration)).toEqual({ code: 'busy' });
+    }
+    expect(JSON.parse(cache.get('trip-location-v1').value))
+      .toEqual({ expires: TIME + 10 * 60 * 1000 });
+  });
+
+  it('shares state with the device trip flow in both directions', () => {
+    // Reception open from /presence: the existing trip_request /
+    // trip_check / trip_submit / trip_result path works as-is,
+    // with no trip_start needed.
+    expect(Code.presenceReception_('open', 120).code).toBe('open');
+    const { requestId } = post('trip_request', props.TRIP_REQUESTER_TOKEN);
+    expect(device('trip_check', { requestId })).toEqual({ pending: true });
+    expect(device('trip_submit', {
+      requestId,
+      latitude: 1.23456,
+      longitude: -2.34567,
+      capturedAt: new Date(TIME).toISOString(),
+    })).toEqual({ accepted: true });
+    expect(post('trip_result', props.TRIP_REQUESTER_TOKEN, { requestId }))
+      .toEqual({
+        location: {
+          latitude: 1.235,
+          longitude: -2.346,
+          capturedAt: new Date(TIME).toISOString(),
+        },
+      });
+    // Reading the result does not close the reception.
+    expect(Code.presenceReception_('status').remainingSec).toBe(7200);
+
+    // The device stop shortcut closes the reception too.
+    expect(device('trip_stop')).toEqual({ active: false });
+    expect(Code.presenceReception_('status')).toEqual(closed);
+
+    // And the iPhone trip_start fallback shows up as an open
+    // 15-minute reception that /presence can close.
+    expect(device('trip_start').active).toBe(true);
+    expect(Code.presenceReception_('status')).toEqual(openShape(15));
+    expect(Code.presenceReception_('close')).toEqual(closed);
+    expect(post('trip_request', props.TRIP_REQUESTER_TOKEN))
+      .toEqual({ error: 'Trip sharing is off.' });
+  });
+});
+
 describe('presenceOwnerDraft_', () => {
-  it('returns the fixed draft while armed', () => {
+  it('returns the fixed draft while the reception is open', () => {
+    seedReception();
     expect(Code.presenceOwnerDraft_()).toEqual({
       from: OWNER,
       to: RECIPIENT,
@@ -164,6 +359,7 @@ describe('presenceOwnerDraft_', () => {
   });
 
   it('is unavailable, disabled or not armed outside the gates', () => {
+    seedReception();
     scriptId = 'other-script';
     expect(Code.presenceOwnerDraft_()).toEqual({ code: 'unavailable' });
     scriptId = 'dummy-script';
@@ -172,19 +368,53 @@ describe('presenceOwnerDraft_', () => {
     expect(Code.presenceOwnerDraft_()).toEqual({ code: 'disabled' });
     props.PRESENCE_OWNER_ENABLED = '1';
 
-    for (const until of [TIME, TIME - 1, TIME + 900001, 'not-a-number']) {
-      props.PRESENCE_OWNER_ONCE_UNTIL = String(until);
-      expect(Code.presenceOwnerDraft_()).toEqual({ code: 'not_armed' });
-    }
-    delete props.PRESENCE_OWNER_ONCE_UNTIL;
+    // A closed reception is the only not_armed state: no separate
+    // manual arming property is consulted anymore.
+    cache.clear();
     expect(Code.presenceOwnerDraft_()).toEqual({ code: 'not_armed' });
 
-    // The far edge of the arming window is still armed.
-    props.PRESENCE_OWNER_ONCE_UNTIL = String(TIME + 900000);
+    // An expired reception is erased (with any unread result) and
+    // likewise not armed, including exactly at the deadline.
+    for (const expires of [TIME, TIME - 1]) {
+      seedReception(expires);
+      cache.set('trip-result-v1', { value: '{}', ttl: 90 });
+      expect(Code.presenceOwnerDraft_()).toEqual({ code: 'not_armed' });
+      expect(cache.has('trip-location-v1')).toBe(false);
+      expect(cache.has('trip-result-v1')).toBe(false);
+    }
+
+    // Both reception durations produce a draft.
+    seedReception(TIME + 15 * 60 * 1000);
+    expect(Code.presenceOwnerDraft_().to).toBe(RECIPIENT);
+    seedReception(TIME + 120 * 60 * 1000);
     expect(Code.presenceOwnerDraft_().to).toBe(RECIPIENT);
   });
 
+  it('needs no second permission after the iPhone trip_start fallback', () => {
+    // Regression: trip_start alone used to leave draft not_armed
+    // because a separate manually armed property had expired, so
+    // tapping the request button on /presence did nothing. The
+    // open reception is now the single gate (mail is mocked here;
+    // no real mail is sent).
+    expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeUndefined();
+    expect(device('trip_start')).toEqual({
+      active: true,
+      expiresAt: new Date(TIME + 15 * 60 * 1000).toISOString(),
+    });
+    expect(Code.presenceReception_('status')).toEqual({
+      code: 'open',
+      active: true,
+      expiresAt: new Date(TIME + 15 * 60 * 1000).toISOString(),
+      remainingSec: 900,
+    });
+    const draft = Code.presenceOwnerDraft_();
+    expect(draft.to).toBe(RECIPIENT);
+    expect(Code.presenceOwnerStart_(draft).code).toBe('waiting');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('requires two long, independent trip tokens', () => {
+    seedReception();
     const good = { ...props };
     const cases = [
       { TRIP_REQUESTER_TOKEN: undefined },
@@ -202,6 +432,7 @@ describe('presenceOwnerDraft_', () => {
   });
 
   it('requires the gmail-gas wake-mail route to be configured', () => {
+    seedReception();
     const good = { ...props };
     const cases = [
       { GMAIL_GAS_URL: undefined },
@@ -217,14 +448,19 @@ describe('presenceOwnerDraft_', () => {
 });
 
 describe('presenceOwnerStart_', () => {
-  it('starts one request, sends one mail and disarms', () => {
-    expect(device('trip_start').active).toBe(true);
+  it('starts one request, sends one mail and keeps the reception open', () => {
+    expect(Code.presenceReception_('open', 15).code).toBe('open');
     const draft = Code.presenceOwnerDraft_();
     const started = Code.presenceOwnerStart_(draft);
     expect(started.code).toBe('waiting');
     expect(started.requestId).toBe(REQUEST_ID);
     expect(started.expiresAt).toBe(new Date(TIME + 120000).toISOString());
-    expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeUndefined();
+    expect(Code.presenceReception_('status')).toEqual({
+      code: 'open',
+      active: true,
+      expiresAt: new Date(TIME + 15 * 60 * 1000).toISOString(),
+      remainingSec: 900,
+    });
     expect(cache.get(`presence-owner-request:${REQUEST_ID}`))
       .toEqual({ value: OWNER, ttl: 120 });
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
@@ -244,6 +480,39 @@ describe('presenceOwnerStart_', () => {
     });
   });
 
+  it('fetches one location per explicit request while open, busy while pending', () => {
+    expect(Code.presenceReception_('open', 120).remainingSec).toBe(7200);
+    const draft = Code.presenceOwnerDraft_();
+
+    const first = Code.presenceOwnerStart_(draft);
+    expect(first.code).toBe('waiting');
+    // A second explicit request while one is pending is busy and
+    // sends no further mail.
+    expect(Code.presenceOwnerStart_(draft)).toEqual({ code: 'busy' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+
+    expect(device('trip_submit', {
+      requestId: first.requestId,
+      latitude: 1.23456,
+      longitude: -2.34567,
+      capturedAt: new Date(TIME).toISOString(),
+    })).toEqual({ accepted: true });
+    expect(Code.presenceOwnerResult_(first.requestId).code).toBe('received');
+
+    // The reception is still open, so the next explicit request
+    // starts a fresh single fetch (mail mocked; nothing real sent).
+    const second = Code.presenceOwnerStart_(Code.presenceOwnerDraft_());
+    expect(second.code).toBe('waiting');
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+    expect(Code.presenceReception_('status').remainingSec).toBe(7200);
+
+    // Closing the reception stops any further request at once.
+    expect(Code.presenceReception_('close').code).toBe('closed');
+    expect(Code.presenceOwnerStart_(draft)).toEqual({ code: 'not_armed' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('fails closed for another project and a busy user lock', () => {
     scriptId = 'other-script';
     expect(Code.presenceOwnerStart_({})).toEqual({ code: 'unavailable' });
@@ -254,11 +523,13 @@ describe('presenceOwnerStart_', () => {
   });
 
   it('passes draft gate codes through', () => {
+    seedReception();
     props.PRESENCE_OWNER_ENABLED = '0';
     expect(Code.presenceOwnerStart_({})).toEqual({ code: 'disabled' });
     props.PRESENCE_OWNER_ENABLED = '1';
-    props.PRESENCE_OWNER_ONCE_UNTIL = String(TIME - 1);
+    cache.clear();
     expect(Code.presenceOwnerStart_({})).toEqual({ code: 'not_armed' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('requires the exact approved draft', () => {
@@ -270,13 +541,34 @@ describe('presenceOwnerStart_', () => {
         .toEqual({ code: 'approve' });
     }
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
-    expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeDefined();
+    expect(Code.presenceReception_('status').code).toBe('open');
   });
 
   it('maps trip errors to off, busy and unavailable', () => {
-    // Sharing never started.
-    expect(Code.presenceOwnerStart_(Code.presenceOwnerDraft_()))
-      .toEqual({ code: 'off' });
+    // The reception closes (or its cache entry is evicted) between
+    // the draft gate inside start and the trip_request: off.
+    seedReception();
+    const draft = Code.presenceOwnerDraft_();
+    let tripReads = 0;
+    vi.stubGlobal('CacheService', {
+      getScriptCache: () => ({
+        get: (key) => {
+          if (key === 'trip-location-v1' && ++tripReads > 1) return undefined;
+          return cache.get(key)?.value;
+        },
+        put: (key, value, ttl) => cache.set(key, { value, ttl }),
+        remove: (key) => cache.delete(key),
+      }),
+    });
+    expect(Code.presenceOwnerStart_(draft)).toEqual({ code: 'off' });
+    vi.stubGlobal('CacheService', {
+      getScriptCache: () => ({
+        get: (key) => cache.get(key)?.value,
+        put: (key, value, ttl) => cache.set(key, { value, ttl }),
+        remove: (key) => cache.delete(key),
+      }),
+    });
+    cache.clear();
 
     // A request is already pending.
     device('trip_start');
@@ -299,7 +591,9 @@ describe('presenceOwnerStart_', () => {
     expect(Code.presenceOwnerStart_(Code.presenceOwnerDraft_()))
       .toEqual({ code: 'send_unknown' });
     expect(cache.has(`presence-owner-request:${REQUEST_ID}`)).toBe(false);
-    expect(props.PRESENCE_OWNER_ONCE_UNTIL).toBeUndefined();
+    // The reception itself stays open; only the pending request
+    // blocks an immediate retry (busy) until it expires.
+    expect(Code.presenceReception_('status').code).toBe('open');
   });
 
   it('treats an unconfirmed gmail-gas response as send_unknown', () => {
