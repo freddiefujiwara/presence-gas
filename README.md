@@ -28,7 +28,8 @@ All actions below use JSON POST to the existing web-app URL with
    `trip_request`. If accepted, it gets a `requestId` (valid for at most
    two minutes). Only then may the client send an email to the opted-in
    iPhone account with a fixed subject prefix and the request ID in the
-   subject. There is no email-sending code in this service.
+   subject. The trip API itself sends no email; the owner page below is the
+only mail sender.
 3. **Wake:** in Shortcuts, make an Email automation for the designated
    account, sender and subject prefix. Enable immediate execution if
    available. Extract the ID from the incoming subject. The email is only a
@@ -51,6 +52,45 @@ automation's input, and background location acquisition vary with iPhone
 settings; local tests do not verify any of those. Do not enable real sharing
 until the owner has approved the setup and tested these states. The recipient
 of a result can retain it separately: don't put coordinates in chat or logs.
+
+### Owner-only one-time location page
+
+Production also serves a本人専用 page at
+`?view=presence-owner-once` on a **separate deployment restricted to
+the owner** ("Only myself"). The device API stays pinned to its
+existing Anyone-access deployment; do not point CI's deployment
+update at the owner deployment, and do not change the manifest
+`webapp.access` away from `ANYONE_ANONYMOUS` for the device API —
+the owner deployment keeps its own pinned version and access.
+
+The page fails closed unless all of these script properties are set
+in the production project (values are never committed here):
+
+- `PRESENCE_OWNER_EMAIL` — the only account allowed to use the page
+  (both the active and effective Session users must match it).
+- `PRESENCE_OWNER_RECIPIENT` — where the one wake mail is sent.
+- `PRESENCE_OWNER_SCRIPT_ID` — pins the one project that may serve
+  the page, so a staging copy stays unavailable.
+- `PRESENCE_OWNER_ENABLED` — must be `1`.
+- `PRESENCE_OWNER_ONCE_UNTIL` — one-shot arming deadline (epoch ms,
+  at most 15 minutes ahead) required before a draft or request.
+- `PRESENCE_OWNER_SPREADSHEET_ID` — pins the spreadsheet a received
+  coarse location is appended to (`owner_location_once` sheet); it
+  must equal `SPREADSHEET_ID`.
+
+Flow: the owner reviews the exact mail draft in a dialog, approves
+it, and only then does the page create a `trip_request`, disarm the
+one-shot window, and send exactly one wake mail carrying the
+request ID in the subject. The page polls `presenceOwnerResult`,
+which consumes the one coarse result, appends one row (capture time,
+coarse latitude/longitude) to `owner_location_once`, and shows it
+briefly. A mail failure is reported as `send_unknown` and never
+retried automatically. The manifest therefore also declares the
+`userinfo.email` and `script.send_mail` OAuth scopes.
+
+Before merging a change that touches this page, set the properties
+above in production; without them the page simply stays unavailable
+(fail closed) while the device API keeps working.
 
 ### Arrival and departure history
 
