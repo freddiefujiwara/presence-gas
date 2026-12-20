@@ -64,9 +64,15 @@
  * (GET ?action=exchange_session&id_token=...), can issue or revoke a
  * one-month magic-link share token (GET ?action=issue_share /
  * revoke_share, owner session required), revoke its own session
- * (GET ?action=revoke_session), and call the one-time location flow
- * with POST JSON actions presence_owner_draft / presence_owner_start /
- * presence_owner_result carrying a session_token or share_token.
+ * (GET ?action=revoke_session), and call the location reception and
+ * per-request location flow with POST JSON actions
+ * presence_reception_status / presence_reception_open /
+ * presence_reception_close and presence_owner_draft /
+ * presence_owner_start / presence_owner_result carrying a
+ * session_token or share_token. Opening the reception (15 minutes
+ * or 2 hours) by itself fetches no location and sends no mail; a
+ * coarse location is requested once per explicit owner request
+ * while the reception is open.
  * API_TOKEN never authorizes these owner actions. Session and share
  * tokens are stored only as SHA-256 hashes (owner_sessions /
  * share_sessions sheets in the presence spreadsheet).
@@ -833,14 +839,15 @@ function exchangeSession_(idToken) {
   }
 }
 
-// Owner-only one-time location flow, API only.
+// Owner-only location reception and per-request location flow, API
+// only.
 //
 // The frontend lives in the separate /presence GitHub Pages
 // repository; this project serves no HTML and needs no owner-only
-// deployment. Requests arrive as POST JSON presence_owner_* actions
-// authenticated by an owner session token or a share token (see
-// above); API_TOKEN never authorizes them. The flow still fails
-// closed unless every check below passes:
+// deployment. Requests arrive as POST JSON presence_reception_* and
+// presence_owner_* actions authenticated by an owner session token
+// or a share token (see above); API_TOKEN never authorizes them.
+// The flow still fails closed unless every check below passes:
 //
 // - PRESENCE_OWNER_EMAIL / PRESENCE_OWNER_RECIPIENT script properties
 //   name the owner account (the wake-mail sender shown in the draft)
@@ -850,9 +857,19 @@ function exchangeSession_(idToken) {
 // - PRESENCE_OWNER_SCRIPT_ID pins the one project allowed to run the
 //   flow (a staging copy stays unavailable unless staging's own
 //   script ID is set in the staging project's properties on purpose).
-// - PRESENCE_OWNER_ENABLED must be '1' and a one-shot arming window
-//   (PRESENCE_OWNER_ONCE_UNTIL, at most 15 minutes ahead) must be
-//   open before a draft can be produced or a request started.
+// - PRESENCE_OWNER_ENABLED must be '1'.
+// - The reception must be open before a draft can be produced or a
+//   request started. The owner opens it from /presence for 15
+//   minutes (the default) or 2 hours (while out) with
+//   presence_reception_open, watches the remaining time with
+//   presence_reception_status, and can stop it at once with
+//   presence_reception_close. Opening the reception by itself
+//   fetches no location and sends no mail; each explicit owner
+//   request while it is open fetches one coarse location. The
+//   reception state is the same TRIP_KEY cache entry the device
+//   trip_start / trip_request / trip_check / trip_submit flow uses,
+//   so the iPhone trip_start shortcut (15 minutes) remains a
+//   fallback way to open it, and either side can close it.
 // - PRESENCE_OWNER_SPREADSHEET_ID pins the spreadsheet a received
 //   coarse location may be appended to (owner_location_once sheet);
 //   it must equal SPREADSHEET_ID.
@@ -862,10 +879,14 @@ function exchangeSession_(idToken) {
 //   GMAIL_GAS_TOKEN is the value of gmail-gas's API_TOKEN script
 //   property; both stay in script properties, never in this repo.
 const PRESENCE_OWNER_ACTIONS = [
+  'presence_reception_status',
+  'presence_reception_open',
+  'presence_reception_close',
   'presence_owner_draft',
   'presence_owner_start',
   'presence_owner_result',
 ];
+const PRESENCE_RECEPTION_DURATIONS = [15, 120];
 
 function handlePresenceOwnerAction_(body) {
   const authorized =
@@ -873,6 +894,12 @@ function handlePresenceOwnerAction_(body) {
     (body.share_token && validateShareToken_(body.share_token));
   if (!authorized) {
     return { status: 401, error: 'unauthorized' };
+  }
+  if (body.action.startsWith('presence_reception_')) {
+    return presenceReception_(
+      body.action.slice('presence_reception_'.length),
+      body.durationMinutes
+    );
   }
   if (body.action === 'presence_owner_draft') {
     return presenceOwnerDraft_();
@@ -893,24 +920,108 @@ export function presenceOwnerConfig_() {
   return { owner: owner, recipient: recipient, p: props };
 }
 
+/**
+ * The trip role tokens and the gmail-gas wake-mail route must both
+ * be configured before the reception can open or a draft can be
+ * produced: two long, independent trip tokens (neither may reuse
+ * API_TOKEN) and a gmail-gas URL with a plausible token.
+ */
+function presenceOwnerTokensOk_(props) {
+  const req = props.getProperty('TRIP_REQUESTER_TOKEN');
+  const dev = props.getProperty('TRIP_DEVICE_TOKEN');
+  const legacy = props.getProperty('API_TOKEN');
+  if (!req || !dev || req.length < 32 || dev.length < 32 || req === dev || req === legacy || dev === legacy) {
+    return false;
+  }
+  const gmailUrl = props.getProperty('GMAIL_GAS_URL');
+  const gmailToken = props.getProperty('GMAIL_GAS_TOKEN');
+  return !!gmailUrl && !!gmailToken && gmailToken.length >= 32 && gmailToken.length <= 512;
+}
+
+/**
+ * The open reception state ({expires, pending?}) from the shared
+ * TRIP_KEY cache entry, or null when the reception is closed. An
+ * expired entry is erased (with any unread result) on the way out,
+ * mirroring the trip flow's own expiry handling. Reading the state
+ * fetches no location and sends no mail.
+ */
+function presenceReceptionState_(cache, now) {
+  const raw = cache.get(TRIP_KEY);
+  if (!raw) return null;
+  const state = JSON.parse(raw);
+  if (now >= state.expires) {
+    cache.remove(TRIP_KEY);
+    cache.remove(TRIP_RESULT_KEY);
+    return null;
+  }
+  return state;
+}
+
+function presenceReceptionOpenResult_(expires, now) {
+  return {
+    code: 'open',
+    active: true,
+    expiresAt: new Date(expires).toISOString(),
+    remainingSec: Math.ceil((expires - now) / 1000),
+  };
+}
+
+/**
+ * presence_reception_status / _open / _close. The reception is the
+ * shared TRIP_KEY entry: open replaces it with {expires} for the
+ * chosen duration (15 or 120 minutes only) and drops any unread
+ * result, close erases it and any unread result at once, and
+ * status reports the remaining time (an expired entry is erased
+ * and reported closed). None of these fetch a location or send
+ * mail; that happens only on an explicit presence_owner_start
+ * while the reception is open. Mutations run under the script lock
+ * the trip flow uses, so they cannot interleave with a device
+ * trip_request / trip_submit.
+ */
+export function presenceReception_(action, durationMinutes) {
+  const c = presenceOwnerConfig_();
+  if (!c) return { code: 'unavailable' };
+  if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
+  if (!presenceOwnerTokensOk_(c.p)) return { code: 'unavailable' };
+  if (action === 'open' && !PRESENCE_RECEPTION_DURATIONS.includes(durationMinutes)) {
+    return { code: 'invalid_duration' };
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(2000)) return { code: 'busy' };
+  try {
+    const now = Date.now();
+    const cache = CacheService.getScriptCache();
+    if (action === 'open') {
+      const expires = now + durationMinutes * 60 * 1000;
+      cache.remove(TRIP_RESULT_KEY);
+      cache.put(TRIP_KEY, JSON.stringify({ expires }), durationMinutes * 60);
+      return presenceReceptionOpenResult_(expires, now);
+    }
+    if (action === 'close') {
+      cache.remove(TRIP_KEY);
+      cache.remove(TRIP_RESULT_KEY);
+      return { code: 'closed', active: false, remainingSec: 0 };
+    }
+    const state = presenceReceptionState_(cache, now);
+    if (!state) return { code: 'closed', active: false, remainingSec: 0 };
+    return presenceReceptionOpenResult_(state.expires, now);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 export function presenceOwnerDraft_() {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
-  const until = Number(c.p.getProperty('PRESENCE_OWNER_ONCE_UNTIL'));
-  const now = Date.now();
-  if (!(until > now && until <= now + 900000)) return { code: 'not_armed' };
-  const req = c.p.getProperty('TRIP_REQUESTER_TOKEN');
-  const dev = c.p.getProperty('TRIP_DEVICE_TOKEN');
-  const legacy = c.p.getProperty('API_TOKEN');
-  if (!req || !dev || req.length < 32 || dev.length < 32 || req === dev || req === legacy || dev === legacy) {
-    return { code: 'unavailable' };
+  // The open reception is the only arming gate: whether it was
+  // opened from /presence or by the iPhone trip_start fallback,
+  // a closed reception means no draft (not_armed, for frontend
+  // compatibility with the previous one-shot arming window).
+  if (!presenceReceptionState_(CacheService.getScriptCache(), Date.now())) {
+    return { code: 'not_armed' };
   }
-  const gmailUrl = c.p.getProperty('GMAIL_GAS_URL');
-  const gmailToken = c.p.getProperty('GMAIL_GAS_TOKEN');
-  if (!gmailUrl || !gmailToken || gmailToken.length < 32 || gmailToken.length > 512) {
-    return { code: 'unavailable' };
-  }
+  if (!presenceOwnerTokensOk_(c.p)) return { code: 'unavailable' };
   return {
     from: c.owner,
     to: c.recipient,
@@ -937,7 +1048,10 @@ export function presenceOwnerStart_(approved) {
           : r && r.error === 'Request already pending.' ? 'busy' : 'unavailable',
       };
     }
-    c.p.deleteProperty('PRESENCE_OWNER_ONCE_UNTIL');
+    // The reception stays open: starting one request does not
+    // close it, so a later explicit request can fetch one more
+    // coarse location until it expires or is closed. A duplicate
+    // request while one is pending maps to busy above.
     const cache = CacheService.getScriptCache();
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, 120);

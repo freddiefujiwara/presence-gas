@@ -82,7 +82,6 @@ beforeEach(() => {
     PRESENCE_OWNER_RECIPIENT: 'wake@example.com',
     PRESENCE_OWNER_SCRIPT_ID: 'dummy-script',
     PRESENCE_OWNER_ENABLED: '1',
-    PRESENCE_OWNER_ONCE_UNTIL: String(TIME + 10 * 60 * 1000),
     TRIP_DEVICE_TOKEN: 'device-dummy-token-0123456789abcdef',
     TRIP_REQUESTER_TOKEN: 'requester-dummy-token-0123456789ab',
     GMAIL_GAS_URL: 'https://script.example.com/exec',
@@ -90,6 +89,13 @@ beforeEach(() => {
   };
   sheets = new Map();
   cache = new Map();
+  // The reception starts open (as presence_reception_open or the
+  // iPhone trip_start fallback would leave it) so draft tests run
+  // under the single reception gate.
+  cache.set('trip-location-v1', {
+    value: JSON.stringify({ expires: TIME + 10 * 60 * 1000 }),
+    ttl: 600,
+  });
   uuidCount = 0;
   tokeninfo = {
     code: 200,
@@ -442,6 +448,22 @@ describe('presence_owner_* POST actions', () => {
     })).toEqual(unauthorized);
     expect(post({ action: 'presence_owner_start', approved: {} })).toEqual(unauthorized);
     expect(post({ action: 'presence_owner_result', requestId: 'x' })).toEqual(unauthorized);
+    for (const action of [
+      'presence_reception_status',
+      'presence_reception_open',
+      'presence_reception_close',
+    ]) {
+      expect(post({ action, durationMinutes: 15 })).toEqual(unauthorized);
+      expect(post({ action, token: props.API_TOKEN, durationMinutes: 15 }))
+        .toEqual(unauthorized);
+      expect(post({ action, session_token: props.API_TOKEN, durationMinutes: 15 }))
+        .toEqual(unauthorized);
+      expect(post({ action, share_token: 'bogus', durationMinutes: 15 }))
+        .toEqual(unauthorized);
+    }
+    // The seeded reception was neither closed nor extended.
+    expect(JSON.parse(cache.get('trip-location-v1').value))
+      .toEqual({ expires: TIME + 10 * 60 * 1000 });
   });
 
   it('accepts a session token, a share token, or either one valid', () => {
@@ -478,9 +500,12 @@ describe('presence_owner_* POST actions', () => {
       approved: { ...draft, body: 'changed' },
     })).toEqual({ code: 'approve' });
 
-    // Sharing is off on the device, so a correct approval maps to off.
+    // With the reception closed, a correct approval is not_armed
+    // and sends nothing (the wake-mail fetch is mocked regardless).
+    expect(post({ action: 'presence_reception_close', share_token }))
+      .toEqual({ code: 'closed', active: false, remainingSec: 0 });
     expect(post({ action: 'presence_owner_start', share_token, approved: draft }))
-      .toEqual({ code: 'off' });
+      .toEqual({ code: 'not_armed' });
 
     expect(post({
       action: 'presence_owner_result',
@@ -489,13 +514,58 @@ describe('presence_owner_* POST actions', () => {
     })).toEqual({ code: 'unavailable' });
   });
 
+  it('dispatches reception status, open and close for session and share tokens', () => {
+    const { session_token } = exchange();
+    const { share_token } = get({ action: 'issue_share', session_token });
+
+    // The seeded reception shows its remaining time.
+    expect(post({ action: 'presence_reception_status', session_token })).toEqual({
+      code: 'open',
+      active: true,
+      expiresAt: new Date(TIME + 10 * 60 * 1000).toISOString(),
+      remainingSec: 600,
+    });
+    expect(post({
+      action: 'presence_reception_open',
+      share_token,
+      durationMinutes: 30,
+    })).toEqual({ code: 'invalid_duration' });
+    expect(post({
+      action: 'presence_reception_open',
+      share_token,
+      durationMinutes: 120,
+    })).toEqual({
+      code: 'open',
+      active: true,
+      expiresAt: new Date(TIME + 120 * 60 * 1000).toISOString(),
+      remainingSec: 7200,
+    });
+    expect(post({ action: 'presence_reception_status', share_token }).remainingSec)
+      .toBe(7200);
+    expect(post({ action: 'presence_reception_close', session_token }))
+      .toEqual({ code: 'closed', active: false, remainingSec: 0 });
+    expect(post({ action: 'presence_reception_status', session_token }))
+      .toEqual({ code: 'closed', active: false, remainingSec: 0 });
+    // A closed reception also closes the draft gate.
+    expect(post({ action: 'presence_owner_draft', session_token }))
+      .toEqual({ code: 'not_armed' });
+    expect(post({
+      action: 'presence_reception_open',
+      session_token,
+      durationMinutes: 15,
+    }).remainingSec).toBe(900);
+    expect(post({ action: 'presence_owner_draft', share_token }).to)
+      .toBe('wake@example.com');
+  });
+
   it('runs the full start flow through the share token', () => {
     const { session_token } = exchange();
     const { share_token } = get({ action: 'issue_share', session_token });
     expect(post({
-      action: 'trip_start',
-      token: props.TRIP_DEVICE_TOKEN,
-    }).active).toBe(true);
+      action: 'presence_reception_open',
+      share_token,
+      durationMinutes: 15,
+    }).code).toBe('open');
     const draft = post({ action: 'presence_owner_draft', share_token });
     const started = post({
       action: 'presence_owner_start',

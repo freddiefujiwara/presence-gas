@@ -11,7 +11,7 @@ speaker should ring).
 
 ## Storage
 
-### Optional: one-time trip location from iPhone
+### Optional: on-demand trip location from iPhone
 
 This feature is off unless both new Script Properties, `TRIP_DEVICE_TOKEN` and
 `TRIP_REQUESTER_TOKEN`, are configured with independent high-entropy secrets
@@ -21,9 +21,14 @@ shortcut shared with others, or source code. The two roles are not interchangeab
 All actions below use JSON POST to the existing web-app URL with
 `{"action":"...","token":"..."}` and the fields specified below.
 
-1. **Personally enable:** an iPhone shortcut using the device token sends
-   `trip_start`. Sharing lasts at most 15 minutes. A separate stop shortcut
-   sends `trip_stop` to erase pending requests and any unread location.
+1. **Personally enable:** the owner opens the reception from the
+   `/presence` screen (15 minutes by default, or 2 hours while out;
+   see the owner API below), or an iPhone shortcut using the device
+   token sends `trip_start` as a fallback (15 minutes). Both write
+   the same reception state, so either side can see and close what
+   the other opened. Opening the reception by itself fetches no
+   location and sends no email. A separate stop shortcut sends
+   `trip_stop` to erase pending requests and any unread location.
 2. **Request:** an authorized client uses its requester token to send
    `trip_request`. If accepted, it gets a `requestId` (valid for at most
    two minutes). Only then may the client send an email to the opted-in
@@ -81,6 +86,15 @@ GET ?action=issue_share&session_token=...
   -> {"share_token": "...", "expires_at": "...", "ttl_seconds": 2592000}
 GET ?action=revoke_share&session_token=...   -> {"revoked": true}
 GET ?action=revoke_session&session_token=... -> {"revoked": true}
+POST {"action": "presence_reception_status", "session_token": "..."}
+  -> {"code": "open", "active": true, "expiresAt": "...", "remainingSec": 900}
+     or {"code": "closed", "active": false, "remainingSec": 0}
+POST {"action": "presence_reception_open", "session_token": "...",
+      "durationMinutes": 15}
+  -> the open shape above; durationMinutes must be 15 or 120,
+     anything else returns {"code": "invalid_duration"}
+POST {"action": "presence_reception_close", "session_token": "..."}
+  -> {"code": "closed", "active": false, "remainingSec": 0}
 POST {"action": "presence_owner_draft", "session_token": "..."}
 POST {"action": "presence_owner_start", "share_token": "...",
       "approved": {"from": "...", "to": "...", "subject": "...", "body": "..."}}
@@ -89,11 +103,27 @@ POST {"action": "presence_owner_result", "session_token": "...",
 ```
 
 `issue_share` / `revoke_share` require a valid owner session. The
-`presence_owner_*` actions accept a `session_token` or a
-`share_token`; with neither valid they return
+`presence_reception_*` and `presence_owner_*` actions accept a
+`session_token` or a `share_token`; with neither valid they return
 `{"status": 401, "error": "unauthorized"}`.
 
-The one-time location flow fails closed unless all of these script
+The reception is the single permission gate: there is no separate
+manually armed window to keep in sync. The owner opens it for 15
+minutes (the default) or 2 hours (while out), the frontend shows
+the remaining time from `presence_reception_status` and offers an
+immediate stop via `presence_reception_close`, and an expired
+reception reports (and becomes) closed. Opening the reception
+fetches no location and sends no mail; while it is open, each
+explicit owner request fetches one coarse location. The reception
+state is shared with the device trip flow above, so the iPhone
+`trip_start` shortcut remains a fallback way to open it for 15
+minutes, and `trip_stop` or `presence_reception_close` closes it
+from either side. Reception actions fail closed like the draft:
+`{"code": "unavailable"}` when the owner config or the trip /
+gmail-gas tokens are not properly set, `{"code": "disabled"}` when
+`PRESENCE_OWNER_ENABLED` is not `1`.
+
+The location flow fails closed unless all of these script
 properties are set in the project (values are never committed here):
 
 - `AVAILABLE_GMAILS` — comma-separated emails allowed to sign in
@@ -102,14 +132,12 @@ properties are set in the project (values are never committed here):
   ID tokens via tokeninfo (same property name as health-gas).
 - `PRESENCE_OWNER_EMAIL` — the owner account, shown as the wake-mail
   sender in the draft.
-- `PRESENCE_OWNER_RECIPIENT` — where the one wake mail is sent.
+- `PRESENCE_OWNER_RECIPIENT` — where each wake mail is sent.
 - `PRESENCE_OWNER_SCRIPT_ID` — pins the one project that may run the
   flow. For staging, set the staging project's own script ID in the
   staging project's properties; without that, staging stays
   unavailable.
 - `PRESENCE_OWNER_ENABLED` — must be `1`.
-- `PRESENCE_OWNER_ONCE_UNTIL` — one-shot arming deadline (epoch ms,
-  at most 15 minutes ahead) required before a draft or request.
 - `PRESENCE_OWNER_SPREADSHEET_ID` — pins the spreadsheet a received
   coarse location is appended to (`owner_location_once` sheet); it
   must equal `SPREADSHEET_ID`.
@@ -120,10 +148,15 @@ properties are set in the project (values are never committed here):
   property, which `bridge_send` requires. Keep it in script
   properties only, never in this repository.
 
-Flow: the frontend shows the exact mail draft, the owner approves
-it, and only then does `presence_owner_start` create a
-`trip_request`, disarm the one-shot window, and send exactly one
-wake mail carrying the request ID in the subject. The mail goes
+Flow: with the reception open, the frontend shows the exact mail
+draft (a closed reception returns `{"code": "not_armed"}`), the
+owner approves it, and only then does `presence_owner_start`
+create a `trip_request` and send exactly one wake mail carrying
+the request ID in the subject. Starting a request does not close
+the reception: once the result is read (or the pending request
+expires), the next explicit request fetches one more coarse
+location, while a duplicate request during a pending one returns
+`{"code": "busy"}`. The mail goes
 through gmail-gas's `bridge_send` action, not MailApp, so this
 project needs no mail scope; gmail-gas must have `BRIDGE_MODE=live`
 for the send to be accepted. The frontend polls
