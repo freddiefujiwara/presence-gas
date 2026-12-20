@@ -1,0 +1,527 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as Code from '../src/Code.js';
+
+// Dummy fixtures only: example addresses, fictional tokens and a
+// fixed clock. The digest stub is a reversible toy hash so tests can
+// seed session rows; production uses SHA-256 via Utilities.
+const TIME = Date.parse('2026-01-01T00:00:00Z');
+const TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const OWNER = 'owner@example.com';
+const HEADERS = [
+  'token_hash', 'issued_at', 'expires_at',
+  'revoked_at', 'access_count', 'last_accessed_at',
+];
+
+let props;
+let sheets;
+let cache;
+let tokeninfo;
+let uuidCount;
+
+function makeSheet(rows = []) {
+  return {
+    rows,
+    getLastRow: () => rows.length,
+    getLastColumn: () => (rows[0] ? rows[0].length : 0),
+    appendRow: (row) => rows.push(row),
+    deleteRow: (row) => rows.splice(row - 1, 1),
+    getDataRange: () => ({ getValues: () => rows }),
+    getRange: (row, col, numRows, numCols) => ({
+      getValue: () => rows[row - 1][col - 1],
+      getValues: () => (numRows === undefined
+        ? [rows[row - 1].slice()]
+        : rows.slice(row - 1, row - 1 + numRows)
+          .map((r) => r.slice(col - 1, col - 1 + numCols))),
+      setValue: (value) => { rows[row - 1][col - 1] = value; },
+      setValues: (values) => { rows[row - 1] = values[0].slice(); },
+    }),
+  };
+}
+
+function hashOf(token) {
+  return global.Utilities.computeDigest('SHA_256', String(token))
+    .map((byte) => ((byte % 256) + 256) % 256)
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+const get = (parameter) => JSON.parse(Code.doGet({ parameter }).text);
+const post = (body) => JSON.parse(
+  Code.doPost({ postData: { contents: JSON.stringify(body) } }).text,
+);
+
+function seedSession(sheetName, token, overrides = {}) {
+  const row = [
+    hashOf(token),
+    new Date(TIME).toISOString(),
+    new Date(TIME + TTL_MS).toISOString(),
+    '',
+    0,
+    '',
+  ];
+  Object.assign(row, overrides);
+  if (!sheets.has(sheetName)) sheets.set(sheetName, makeSheet([HEADERS.slice()]));
+  sheets.get(sheetName).rows.push(row);
+  return row;
+}
+
+function exchange() {
+  const res = get({ action: 'exchange_session', id_token: 'dummy-id-token' });
+  expect(res.session_token).toBeTruthy();
+  return res;
+}
+
+beforeEach(() => {
+  props = {
+    API_TOKEN: 'legacy-dummy-token-0123456789abcdef',
+    SPREADSHEET_ID: 'dummy-spreadsheet',
+    AVAILABLE_GMAILS: 'Owner@Example.com, other@example.com,,',
+    GOOGLE_OAUTH_CLIENT_ID: 'dummy-client-id',
+    PRESENCE_OWNER_SPREADSHEET_ID: 'dummy-spreadsheet',
+    PRESENCE_OWNER_EMAIL: OWNER,
+    PRESENCE_OWNER_RECIPIENT: 'wake@example.com',
+    PRESENCE_OWNER_SCRIPT_ID: 'dummy-script',
+    PRESENCE_OWNER_ENABLED: '1',
+    PRESENCE_OWNER_ONCE_UNTIL: String(TIME + 10 * 60 * 1000),
+    TRIP_DEVICE_TOKEN: 'device-dummy-token-0123456789abcdef',
+    TRIP_REQUESTER_TOKEN: 'requester-dummy-token-0123456789ab',
+    GMAIL_GAS_URL: 'https://script.example.com/exec',
+    GMAIL_GAS_TOKEN: 'gmail-dummy-token-0123456789abcdef',
+  };
+  sheets = new Map();
+  cache = new Map();
+  uuidCount = 0;
+  tokeninfo = {
+    code: 200,
+    payload: {
+      iss: 'https://accounts.google.com',
+      aud: 'dummy-client-id',
+      exp: Math.floor(TIME / 1000) + 3600,
+      email_verified: 'true',
+      email: 'OWNER@example.com',
+      sub: 'dummy-subject',
+    },
+  };
+
+  vi.useFakeTimers();
+  vi.setSystemTime(TIME);
+  vi.stubGlobal('PropertiesService', {
+    getScriptProperties: () => ({
+      getProperty: (key) => props[key] ?? null,
+      setProperty: (key, value) => { props[key] = value; },
+      deleteProperty: (key) => { delete props[key]; },
+    }),
+  });
+  vi.stubGlobal('ScriptApp', { getScriptId: () => 'dummy-script' });
+  vi.stubGlobal('ContentService', {
+    createTextOutput: (text) => ({ text, setMimeType() {} }),
+    MimeType: { JSON: 'application/json' },
+  });
+  vi.stubGlobal('CacheService', {
+    getScriptCache: () => ({
+      get: (key) => cache.get(key)?.value,
+      put: (key, value, ttl) => cache.set(key, { value, ttl }),
+      remove: (key) => cache.delete(key),
+    }),
+  });
+  vi.stubGlobal('LockService', {
+    getUserLock: () => ({ tryLock: () => true, releaseLock: vi.fn() }),
+    getScriptLock: () => ({
+      tryLock: () => true,
+      waitLock: vi.fn(),
+      releaseLock: vi.fn(),
+    }),
+  });
+  vi.stubGlobal('UrlFetchApp', {
+    fetch: vi.fn((url) => {
+      if (String(url).startsWith('https://oauth2.googleapis.com/tokeninfo')) {
+        if (tokeninfo.throwValue !== undefined) throw tokeninfo.throwValue;
+        return {
+          getResponseCode: () => tokeninfo.code,
+          getContentText: () => JSON.stringify(tokeninfo.payload),
+        };
+      }
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ok: true, sent: true }),
+      };
+    }),
+  });
+  vi.stubGlobal('SpreadsheetApp', {
+    openById: vi.fn(() => ({
+      getSheetByName: (name) => sheets.get(name) ?? null,
+      insertSheet: (name) => {
+        const sheet = makeSheet();
+        sheets.set(name, sheet);
+        return sheet;
+      },
+      getSheets: () => [...sheets.values()],
+    })),
+    flush: vi.fn(),
+  });
+  vi.stubGlobal('Utilities', {
+    DigestAlgorithm: { SHA_256: 'SHA_256' },
+    computeDigest: (algorithm, value) => {
+      expect(algorithm).toBe('SHA_256');
+      return [-128, ...String(value).split('').map((ch) => ch.charCodeAt(0) - 64)];
+    },
+    getUuid: () => `123e4567-e89b-12d3-a456-42661417${String(uuidCount++).padStart(4, '0')}`,
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('exchange_session', () => {
+  it('issues a 30-day owner session and stores only its hash', () => {
+    const res = exchange();
+    expect(res.ttl_seconds).toBe(30 * 24 * 60 * 60);
+    expect(res.expires_at).toBe(new Date(TIME + TTL_MS).toISOString());
+    expect(Object.keys(res).sort()).toEqual(['expires_at', 'session_token', 'ttl_seconds']);
+
+    const rows = sheets.get('owner_sessions').rows;
+    expect(rows[0]).toEqual(HEADERS);
+    expect(rows[1][0]).toBe(hashOf(res.session_token));
+    expect(rows[1][0]).not.toContain(res.session_token);
+    expect(rows[1].slice(1)).toEqual([
+      new Date(TIME).toISOString(),
+      new Date(TIME + TTL_MS).toISOString(),
+      '',
+      0,
+      '',
+    ]);
+    const [url, options] = global.UrlFetchApp.fetch.mock.calls[0];
+    expect(url).toBe(
+      'https://oauth2.googleapis.com/tokeninfo?id_token=dummy-id-token',
+    );
+    expect(options).toEqual({ muteHttpExceptions: true });
+  });
+
+  it('accepts the bare issuer and boolean email_verified', () => {
+    tokeninfo.payload.iss = 'accounts.google.com';
+    tokeninfo.payload.email_verified = true;
+    expect(exchange().session_token).toBeTruthy();
+  });
+
+  it('lets owner sessions from several devices coexist', () => {
+    const first = exchange();
+    const second = exchange();
+    expect(first.session_token).not.toBe(second.session_token);
+    for (const session of [first, second]) {
+      const share = get({ action: 'issue_share', session_token: session.session_token });
+      expect(share.share_token).toBeTruthy();
+    }
+    const rows = sheets.get('owner_sessions').rows;
+    expect(rows[1][3]).toBe('');
+    expect(rows[2][3]).toBe('');
+    // Access bookkeeping was updated on validation.
+    expect(rows[1][4]).toBe(1);
+    expect(rows[1][5]).toBe(new Date(TIME).toISOString());
+  });
+
+  it.each([
+    ['missing id token', () => get({ action: 'exchange_session' }), 401, 'missing id token'],
+    ['missing client id', () => {
+      delete props.GOOGLE_OAUTH_CLIENT_ID;
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'missing GOOGLE_OAUTH_CLIENT_ID'],
+    ['tokeninfo rejects', () => {
+      tokeninfo.code = 400;
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'token verification failed'],
+    ['bad issuer', () => {
+      tokeninfo.payload.iss = 'https://example.com';
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'invalid iss'],
+    ['bad audience', () => {
+      tokeninfo.payload.aud = 'other-client';
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'invalid aud'],
+    ['expired token', () => {
+      tokeninfo.payload.exp = Math.floor(TIME / 1000);
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'token expired'],
+    ['missing exp', () => {
+      delete tokeninfo.payload.exp;
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'token expired'],
+    ['non-numeric exp', () => {
+      tokeninfo.payload.exp = 'not-a-number';
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'token expired'],
+    ['unverified email', () => {
+      tokeninfo.payload.email_verified = false;
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'email not verified'],
+    ['missing email', () => {
+      delete tokeninfo.payload.email;
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'missing email'],
+    ['forbidden email', () => {
+      tokeninfo.payload.email = 'stranger@example.com';
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 403, 'forbidden email'],
+    ['allowlist unset', () => {
+      delete props.AVAILABLE_GMAILS;
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 403, 'forbidden email'],
+    ['fetch throws an error', () => {
+      tokeninfo.throwValue = new Error('network down');
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'network down'],
+    ['fetch throws a non-error', () => {
+      tokeninfo.throwValue = {};
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'unauthorized'],
+    ['spreadsheet not set up', () => {
+      delete props.SPREADSHEET_ID;
+      return get({ action: 'exchange_session', id_token: 'x' });
+    }, 401, 'not set up: SPREADSHEET_ID is missing'],
+  ])('fails with %s', (_name, run, status, error) => {
+    expect(run()).toEqual({ status, error });
+  });
+});
+
+describe('issue_share / revoke_share', () => {
+  it('requires a valid owner session; API_TOKEN does not work', () => {
+    expect(get({ action: 'issue_share' }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(get({ action: 'issue_share', session_token: 'bogus' }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(get({ action: 'issue_share', session_token: props.API_TOKEN }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(get({ action: 'revoke_share', session_token: props.API_TOKEN }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+  });
+
+  it('issues a one-month share token, storing only its hash', () => {
+    const { session_token } = exchange();
+    const res = get({ action: 'issue_share', session_token });
+    expect(res.ttl_seconds).toBe(30 * 24 * 60 * 60);
+    expect(res.expires_at).toBe(new Date(TIME + TTL_MS).toISOString());
+    expect(Object.keys(res).sort()).toEqual(['expires_at', 'share_token', 'ttl_seconds']);
+    const rows = sheets.get('share_sessions').rows;
+    expect(rows[0]).toEqual(HEADERS);
+    expect(rows[1][0]).toBe(hashOf(res.share_token));
+    expect(rows[1][0]).not.toContain(res.share_token);
+  });
+
+  it('reissuing revokes the old link; revoke_share kills the current one', () => {
+    const { session_token } = exchange();
+    const first = get({ action: 'issue_share', session_token });
+    expect(post({ action: 'presence_owner_draft', share_token: first.share_token }).to)
+      .toBe('wake@example.com');
+
+    const second = get({ action: 'issue_share', session_token });
+    expect(post({ action: 'presence_owner_draft', share_token: first.share_token }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(post({ action: 'presence_owner_draft', share_token: second.share_token }).to)
+      .toBe('wake@example.com');
+
+    expect(get({ action: 'revoke_share', session_token })).toEqual({ revoked: true });
+    expect(post({ action: 'presence_owner_draft', share_token: second.share_token }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    // Revoking again is a no-op success.
+    expect(get({ action: 'revoke_share', session_token })).toEqual({ revoked: true });
+  });
+
+  it('a share token cannot issue or revoke share links', () => {
+    const { session_token } = exchange();
+    const { share_token } = get({ action: 'issue_share', session_token });
+    expect(get({ action: 'issue_share', session_token: share_token }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(get({ action: 'revoke_share', session_token: share_token }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+  });
+
+  it('revokes only active share rows when reissuing', () => {
+    seedSession('owner_sessions', 'seeded-owner');
+    const active = seedSession('share_sessions', 'active-share');
+    const activeDate = seedSession('share_sessions', 'active-date-share', {
+      2: new Date(TIME + TTL_MS),
+    });
+    const expired = seedSession('share_sessions', 'expired-share', {
+      2: new Date(TIME - 1000).toISOString(),
+    });
+    const revoked = seedSession('share_sessions', 'revoked-share', {
+      3: new Date(TIME - 1000),
+    });
+    const noExpiry = seedSession('share_sessions', 'no-expiry-share', { 2: '' });
+
+    const res = get({ action: 'issue_share', session_token: 'seeded-owner' });
+    expect(res.share_token).toBeTruthy();
+    const nowIso = new Date(TIME).toISOString();
+    expect(active[3]).toBe(nowIso);
+    expect(activeDate[3]).toBe(nowIso);
+    expect(expired[3]).toBe('');
+    expect(revoked[3]).toEqual(new Date(TIME - 1000));
+    expect(noExpiry[3]).toBe('');
+  });
+});
+
+describe('revoke_session', () => {
+  it('revokes only that session and always reports revoked', () => {
+    const first = exchange();
+    const second = exchange();
+    expect(get({ action: 'revoke_session', session_token: first.session_token }))
+      .toEqual({ revoked: true });
+    expect(get({ action: 'issue_share', session_token: first.session_token }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(get({ action: 'issue_share', session_token: second.session_token }).share_token)
+      .toBeTruthy();
+    // Unknown, already-revoked and missing tokens are no-op successes.
+    expect(get({ action: 'revoke_session', session_token: first.session_token }))
+      .toEqual({ revoked: true });
+    expect(get({ action: 'revoke_session', session_token: 'bogus' }))
+      .toEqual({ revoked: true });
+    expect(get({ action: 'revoke_session' })).toEqual({ revoked: true });
+  });
+
+  it('works when the spreadsheet is not set up', () => {
+    delete props.SPREADSHEET_ID;
+    expect(get({ action: 'revoke_session', session_token: 'bogus' }))
+      .toEqual({ revoked: true });
+    expect(get({ action: 'issue_share', session_token: 'bogus' }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+  });
+});
+
+describe('session validation against seeded rows', () => {
+  it('accepts Date-typed cells and empty access counts', () => {
+    seedSession('owner_sessions', 'someone-else');
+    const row = seedSession('owner_sessions', 'seeded-owner', {
+      2: new Date(TIME + TTL_MS),
+      4: '',
+    });
+    expect(get({ action: 'issue_share', session_token: 'seeded-owner' }).share_token)
+      .toBeTruthy();
+    expect(row[4]).toBe(1);
+    expect(row[5]).toBe(new Date(TIME).toISOString());
+  });
+
+  it.each([
+    ['revoked', { 3: new Date(TIME).toISOString() }],
+    ['revoked Date cell', { 3: new Date(TIME) }],
+    ['expired', { 2: new Date(TIME).toISOString() }],
+    ['missing expiry', { 2: '' }],
+  ])('rejects a %s session', (_name, overrides) => {
+    seedSession('owner_sessions', 'seeded-owner', overrides);
+    expect(get({ action: 'issue_share', session_token: 'seeded-owner' }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+  });
+
+  it('adds the header to an existing empty session sheet', () => {
+    sheets.set('owner_sessions', makeSheet());
+    expect(get({ action: 'issue_share', session_token: 'bogus' }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(sheets.get('owner_sessions').rows).toEqual([HEADERS]);
+  });
+
+  it('keeps an existing header-only session sheet untouched', () => {
+    sheets.set('owner_sessions', makeSheet([HEADERS.slice()]));
+    expect(get({ action: 'issue_share', session_token: 'bogus' }))
+      .toEqual({ status: 401, error: 'unauthorized' });
+    expect(sheets.get('owner_sessions').rows).toEqual([HEADERS]);
+  });
+});
+
+describe('presence_owner_* POST actions', () => {
+  it('rejects missing, bogus and API_TOKEN credentials', () => {
+    const unauthorized = { status: 401, error: 'unauthorized' };
+    expect(post({ action: 'presence_owner_draft' })).toEqual(unauthorized);
+    expect(post({ action: 'presence_owner_draft', token: props.API_TOKEN }))
+      .toEqual(unauthorized);
+    expect(post({ action: 'presence_owner_draft', session_token: props.API_TOKEN }))
+      .toEqual(unauthorized);
+    expect(post({
+      action: 'presence_owner_draft',
+      session_token: 'bogus',
+      share_token: 'also-bogus',
+    })).toEqual(unauthorized);
+    expect(post({ action: 'presence_owner_start', approved: {} })).toEqual(unauthorized);
+    expect(post({ action: 'presence_owner_result', requestId: 'x' })).toEqual(unauthorized);
+  });
+
+  it('accepts a session token, a share token, or either one valid', () => {
+    const { session_token } = exchange();
+    const { share_token } = get({ action: 'issue_share', session_token });
+    const draft = {
+      from: OWNER,
+      to: 'wake@example.com',
+      subject: 'Presence-Location: ＜新しい依頼ID＞',
+      body: '本人専用の位置共有を1回依頼します。iPhoneで許可した場合のみ、概略位置と取得時刻を本人専用のスプレッドシートに1件記録します。このメールへの返信は不要です。',
+    };
+    expect(post({ action: 'presence_owner_draft', session_token })).toEqual(draft);
+    expect(post({ action: 'presence_owner_draft', share_token })).toEqual(draft);
+    expect(post({
+      action: 'presence_owner_draft',
+      session_token: 'bogus',
+      share_token,
+    })).toEqual(draft);
+    expect(post({
+      action: 'presence_owner_draft',
+      session_token,
+      share_token: 'bogus',
+    })).toEqual(draft);
+  });
+
+  it('dispatches start and result with the approved draft', () => {
+    const { session_token } = exchange();
+    const { share_token } = get({ action: 'issue_share', session_token });
+    const draft = post({ action: 'presence_owner_draft', share_token });
+
+    expect(post({
+      action: 'presence_owner_start',
+      share_token,
+      approved: { ...draft, body: 'changed' },
+    })).toEqual({ code: 'approve' });
+
+    // Sharing is off on the device, so a correct approval maps to off.
+    expect(post({ action: 'presence_owner_start', share_token, approved: draft }))
+      .toEqual({ code: 'off' });
+
+    expect(post({
+      action: 'presence_owner_result',
+      session_token,
+      requestId: 'not-a-uuid',
+    })).toEqual({ code: 'unavailable' });
+  });
+
+  it('runs the full start flow through the share token', () => {
+    const { session_token } = exchange();
+    const { share_token } = get({ action: 'issue_share', session_token });
+    expect(post({
+      action: 'trip_start',
+      token: props.TRIP_DEVICE_TOKEN,
+    }).active).toBe(true);
+    const draft = post({ action: 'presence_owner_draft', share_token });
+    const started = post({
+      action: 'presence_owner_start',
+      share_token,
+      approved: draft,
+    });
+    expect(started.code).toBe('waiting');
+    expect(post({
+      action: 'presence_owner_result',
+      share_token,
+      requestId: started.requestId,
+    })).toEqual({ code: 'waiting' });
+  });
+});
+
+describe('existing device API is unchanged', () => {
+  it('still writes and reads presence with API_TOKEN via GET', () => {
+    const written = get({
+      token: props.API_TOKEN,
+      person: 'alice',
+      place: 'home',
+      action: 'arrive',
+    });
+    expect(written.ok).toBe(true);
+    const read = get({ token: props.API_TOKEN, person: 'alice' });
+    expect(read.present).toBe(true);
+    expect(read.place).toBe('home');
+  });
+});
