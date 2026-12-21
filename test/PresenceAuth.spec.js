@@ -18,7 +18,7 @@ let cache;
 let tokeninfo;
 let uuidCount;
 
-function makeSheet(rows = []) {
+function makeSheet(rows = [], formulaRows = []) {
   return {
     rows,
     getLastRow: () => rows.length,
@@ -32,8 +32,12 @@ function makeSheet(rows = []) {
         ? [rows[row - 1].slice()]
         : rows.slice(row - 1, row - 1 + numRows)
           .map((r) => r.slice(col - 1, col - 1 + numCols))),
+      getFormulas: () => Array.from({ length: numRows }, (_, i) =>
+        Array.from({ length: numCols }, (_, j) => formulaRows[row - 1 + i]?.[col - 1 + j] || '')),
       setValue: (value) => { rows[row - 1][col - 1] = value; },
-      setValues: (values) => { rows[row - 1] = values[0].slice(); },
+      setValues: (values) => values.forEach((r, i) => r.forEach((value, j) => {
+        rows[row - 1 + i][col - 1 + j] = value;
+      })),
     }),
   };
 }
@@ -673,6 +677,109 @@ describe('presence_owner_events', () => {
       }
     }
   );
+
+  it('backfills only empty named-place arrivals and departures and retains the private preset marker', () => {
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = '{"home":[10,20],"work":[0,0],"school":[30,40]}';
+    const time = '2026-01-01T01:00:00.000Z';
+    const events = makeSheet([
+      ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'],
+      [time, 'owner', 'home', 'arrive'],
+      [time, 'owner', 'home', 'leave', 5, 6],
+      [time, 'owner', 'work', 'arrive', '', 23],
+      [time, 'owner', 'work', 'leave', '', ''],
+      [time, 'other', 'school', 'arrive'],
+      [time, 'other', 'school', 'leave'],
+      [time, 'owner', 'home', 'location'],
+      [time, 'owner', 'office', 'arrive'],
+      ['', 'owner', 'home', 'leave'],
+    ], { 6: { 4: '=IF(FALSE, 20, "")' } });
+    sheets.set('events', events);
+    const before = JSON.stringify(events.rows);
+    const { session_token } = exchange();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(Code.previewHistoryPresetBackfill()).toEqual({
+        eligible: { home: 1, work: 1, school: 1 }, written: { home: 0, work: 0, school: 0 }, remaining: 3,
+      });
+      expect(JSON.stringify(events.rows)).toBe(before);
+      expect(Code.applyHistoryPresetBackfill()).toEqual({
+        eligible: { home: 1, work: 1, school: 1 }, written: { home: 1, work: 1, school: 1 }, remaining: 0,
+      });
+      expect(Code.applyHistoryPresetBackfill().remaining).toBe(0);
+    } finally { log.mockRestore(); }
+    expect(events.rows.map((r) => r.slice(4))).toEqual([
+      ['latitude', 'longitude', 'coordinate_source'], [10, 20, 'preset'], [5, 6], ['', 23],
+      [0, 0, 'preset'], [30, 40, 'preset'], [], [], [], [],
+    ]);
+    delete props.PRESENCE_HISTORY_PLACE_COORDINATES;
+    const ownerEvents = post({ action, session_token }).events;
+    expect(ownerEvents[0]).toMatchObject({ latitude: 10, longitude: 20, coordinateSource: 'preset' });
+    expect(ownerEvents[1]).toMatchObject({ latitude: 5, longitude: 6 });
+    expect(ownerEvents[1]).not.toHaveProperty('coordinateSource');
+    const legacyEvents = get({ token: props.API_TOKEN, events: 'true' }).events;
+    expect(legacyEvents[0]).not.toHaveProperty('latitude');
+    expect(legacyEvents[0]).not.toHaveProperty('coordinateSource');
+    expect(legacyEvents[1]).toMatchObject({ latitude: 5, longitude: 6 });
+  });
+
+  it('refuses a deployment mismatch or an occupied unexpected column', () => {
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = '{"home":[10,20],"work":[0,0],"school":[30,40]}';
+    const events = makeSheet([
+      ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude', 'other_data'],
+      ['2026-01-01T01:00:00.000Z', 'owner', 'home', 'arrive'],
+    ]);
+    sheets.set('events', events);
+    expect(() => Code.applyHistoryPresetBackfill()).toThrow('unexpected sheet columns');
+    props.PRESENCE_OWNER_SCRIPT_ID = 'different-project';
+    expect(() => Code.applyHistoryPresetBackfill()).toThrow('deployment pin mismatch');
+    expect(events.rows[1]).toHaveLength(4);
+  });
+
+  it('returns no candidates for empty sheets, and refuses invalid configuration', () => {
+    expect(() => Code.previewHistoryPresetBackfill()).toThrow('all three private presets are required');
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = '{"home":[10,20],"work":[0,0],"school":[30,40]}';
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(Code.previewHistoryPresetBackfill().remaining).toBe(0);
+      sheets.set('events', makeSheet([['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']]));
+      expect(Code.previewHistoryPresetBackfill().remaining).toBe(0);
+    } finally { log.mockRestore(); }
+    delete props.SPREADSHEET_ID;
+    expect(() => Code.applyHistoryPresetBackfill()).toThrow('deployment pin mismatch');
+  });
+
+  it('bounds a batch, skips malformed rows, and detects a failed read-back', () => {
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = '{"home":[10,20],"work":[0,0],"school":[30,40]}';
+    const header = ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'];
+    const time = '2026-01-01T01:00:00.000Z';
+    const events = makeSheet([
+      header, ['not a timestamp', 'owner', 'home', 'arrive'], [time, '', 'home', 'arrive'],
+      ...Array.from({ length: 201 }, () => [time, 'owner', 'home', 'arrive']),
+    ]);
+    sheets.set('events', events);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(Code.applyHistoryPresetBackfill()).toMatchObject({ written: { home: 200 }, remaining: 1 });
+      expect(events.rows[1]).toHaveLength(4);
+      expect(events.rows[2]).toHaveLength(4);
+      vi.mocked(SpreadsheetApp.flush).mockImplementationOnce(() => { events.rows[203][4] = 'wrong'; });
+      expect(() => Code.applyHistoryPresetBackfill()).toThrow('write-back check failed');
+      events.rows[203].splice(4);
+      vi.mocked(SpreadsheetApp.flush).mockImplementationOnce(() => { events.rows[0][6] = 'wrong'; });
+      expect(() => Code.applyHistoryPresetBackfill()).toThrow('write-back check failed');
+    } finally { log.mockRestore(); }
+  });
+
+  it.each([
+    ['incorrect data header', ['bad', 'person', 'place', 'action', 'latitude', 'longitude'], [], {}],
+    ['formula in source header', ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'], [], { 0: { 6: '=A1' } }],
+    ['value in undocumented source column', ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'], ['', '', 'unknown'], {}],
+    ['formula in undocumented source column', ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'], [], { 1: { 6: '=A1' } }],
+  ])('refuses %s', (description, header, cells, formulas) => {
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = '{"home":[10,20],"work":[0,0],"school":[30,40]}';
+    sheets.set('events', makeSheet([header, ['2026-01-01T01:00:00.000Z', 'owner', 'home', 'arrive', ...cells]], formulas));
+    expect(() => Code.previewHistoryPresetBackfill()).toThrow('unexpected sheet columns');
+  });
 
   it('returns an empty list without creating a missing events sheet', () => {
     expect(post({ action, session_token: exchange().session_token })).toEqual({ events: [] });
