@@ -63,7 +63,7 @@
  * Google ID token for a 30-day owner session
  * (GET ?action=exchange_session&id_token=...), can issue or revoke a
  * one-month magic-link share token (GET ?action=issue_share /
- * revoke_share, owner session required), revoke its own session
+ * revoke_share for Google sessions, or POST JSON for either credential), revoke its own session
  * (GET ?action=revoke_session), and call the location reception and
  * per-request location flow with POST JSON actions
  * presence_reception_status / presence_reception_open /
@@ -96,12 +96,7 @@ export function doGet(e) {
     return createJsonResponse(exchangeSession_(params.id_token));
   }
   if (params.action === 'issue_share' || params.action === 'revoke_share') {
-    if (!validateOwnerToken_(params.session_token)) {
-      return createJsonResponse({ status: 401, error: 'unauthorized' });
-    }
-    return createJsonResponse(
-      params.action === 'issue_share' ? issueShareSession_() : revokeShareSession_()
-    );
+    return createJsonResponse(manageShareSession_({ action: params.action, session_token: params.session_token }));
   }
   if (params.action === 'revoke_session') {
     return createJsonResponse(revokeOwnerSession_(params.session_token));
@@ -132,17 +127,18 @@ export function doPost(e) {
   if (body && typeof body.action === 'string' && body.action.startsWith('trip_')) {
     return createJsonResponse(handleTripLocation(body));
   }
-  if (body.action === 'presence_owner_events') {
-    const owner = validateOwnerToken_(body.session_token);
-    if (!owner && !validateShareToken_(body.share_token)) {
-      return createJsonResponse({ status: 401, error: 'unauthorized' });
-    }
-    const placesAccess = owner && body.resolvePlaces === true ? historyPlacesAccess_(owner) : '';
-    return createJsonResponse(readOwnerEvents_(placesAccess));
+  if (body.action === 'issue_share' || body.action === 'revoke_share') {
+    return createJsonResponse(manageShareSession_(body));
   }
-  if (body.action === 'presence_owner_register_place') {
+  if (body.action === 'presence_owner_events' || body.action === 'presence_owner_register_place') {
     const owner = validateOwnerToken_(body.session_token);
-    if (!owner || historyPlacesAccess_(owner) !== 'allowed') {
+    const share = !owner && validateShareToken_(body.share_token);
+    if (body.action === 'presence_owner_events') {
+      if (!owner && !share) return createJsonResponse({ status: 401, error: 'unauthorized' });
+      const placesAccess = body.resolvePlaces === true ? historyPlacesAccess_(owner || share, Boolean(share)) : '';
+      return createJsonResponse(readOwnerEvents_(placesAccess));
+    }
+    if ((!owner && !share) || historyPlacesAccess_(owner || share, Boolean(share)) !== 'allowed') {
       return createJsonResponse({ status: 403, code: 'unavailable' });
     }
     return createJsonResponse(registerHistoryPlace_(body));
@@ -565,12 +561,13 @@ function readHistoryPlaceCoordinates_(props) {
   return places;
 }
 
-function historyPlacesAccess_(session) {
+function historyPlacesAccess_(session, share = false) {
   const props = PropertiesService.getScriptProperties();
   const configured = (props.getProperty('PRESENCE_HISTORY_REGISTRATION_EMAIL') || '').trim().toLowerCase();
   const allowed = getAllowedEmails_();
   const owner = configured || (allowed.length === 1 ? allowed[0] : '');
   if (!owner || !allowed.includes(owner)) return '';
+  if (share) return 'allowed';
   if (!session.email) return 'reauthenticate';
   return session.email === owner ? 'allowed' : '';
 }
@@ -1048,10 +1045,13 @@ function revokeActiveSessions_(sheetName, nowIso) {
   });
 }
 
-function issueSession_(sheetName, tokenKey, revokePrevious, email) {
+function issueSession_(sheetName, tokenKey, revokePrevious, email, expiryLimit) {
   const now = new Date();
   const nowIso = now.toISOString();
-  const expiresIso = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000).toISOString();
+  const normalExpiry = now.getTime() + SESSION_TTL_SECONDS * 1000;
+  const expiry = expiryLimit ? Math.min(Date.parse(expiryLimit), normalExpiry) : normalExpiry;
+  if (!Number.isFinite(expiry) || expiry <= now.getTime()) return { status: 401, error: 'unauthorized' };
+  const expiresIso = new Date(expiry).toISOString();
   if (revokePrevious) {
     revokeActiveSessions_(sheetName, nowIso);
   }
@@ -1067,7 +1067,7 @@ function issueSession_(sheetName, tokenKey, revokePrevious, email) {
     row.push(email);
   }
   sheet.appendRow(row);
-  const result = { expires_at: expiresIso, ttl_seconds: SESSION_TTL_SECONDS };
+  const result = { expires_at: expiresIso, ttl_seconds: Math.floor((expiry - now.getTime()) / 1000) };
   result[tokenKey] = token;
   return result;
 }
@@ -1106,8 +1106,25 @@ function validateShareToken_(token) {
   return validateSessionToken_(SHARE_SHEET_NAME, token);
 }
 
-function issueShareSession_() {
-  return issueSession_(SHARE_SHEET_NAME, 'share_token', true);
+function issueShareSession_(expiryLimit) {
+  return issueSession_(SHARE_SHEET_NAME, 'share_token', true, undefined, expiryLimit);
+}
+
+function manageShareSession_(body) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return { status: 503, code: 'busy' };
+  try {
+    const owner = validateOwnerToken_(body.session_token);
+    const share = !owner && validateShareToken_(body.share_token);
+    if (!owner && !share) return { status: 401, error: 'unauthorized' };
+    // A link can rotate itself, but only a Google login can reset the
+    // original lifetime. Revalidation under the lock rejects old links.
+    return body.action === 'issue_share'
+      ? issueShareSession_(share ? share.expires_at : undefined)
+      : revokeShareSession_();
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function revokeShareSession_() {
