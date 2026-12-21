@@ -130,9 +130,12 @@ properties are set in the project (values are never committed here):
   (same property name and scheme as health-gas).
 - `GOOGLE_OAUTH_CLIENT_ID` — OAuth client ID used to verify Google
   ID tokens via tokeninfo (same property name as health-gas).
-- `PRESENCE_OWNER_EMAIL` — the owner account, shown as the wake-mail
-  sender in the draft.
-- `PRESENCE_OWNER_RECIPIENT` — where each wake mail is sent.
+- `PRESENCE_OWNER_EMAIL` — the wake-mail sender (From): the owner
+  account gmail-gas sends as. It is passed to gmail-gas, which
+  rejects a sender that is not its own account.
+- `PRESENCE_OWNER_RECIPIENT` — where each wake mail is sent (To).
+  It must differ from `PRESENCE_OWNER_EMAIL`; an equal recipient
+  fails closed instead of mailing the sending account.
 - `PRESENCE_OWNER_SCRIPT_ID` — pins the one project that may run the
   flow. For staging, set the staging project's own script ID in the
   staging project's properties; without that, staging stays
