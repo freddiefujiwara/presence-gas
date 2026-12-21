@@ -595,3 +595,58 @@ describe('existing device API is unchanged', () => {
     expect(read.place).toBe('home');
   });
 });
+
+describe('presence_owner_events', () => {
+  const action = 'presence_owner_events';
+
+  it('returns all populated events in reverse chronological order without changing the events sheet or requesting location', () => {
+    const { session_token } = exchange();
+    const events = makeSheet([
+      ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'],
+      ['2026-01-01T01:00:00.000Z', 'example', 'office', 'leave'],
+      ['', '', '', '', '', ''],
+      [new Date('2026-01-01T02:00:00.000Z'), 'owner', '', 'location', 0, 12.34],
+      ['2026-01-01T00:00:00.000Z', 'example', 'office', 'arrive'],
+    ]);
+    sheets.set('events', events);
+    const before = JSON.stringify(events.rows);
+    const cacheBefore = JSON.stringify([...cache]);
+    vi.mocked(UrlFetchApp.fetch).mockClear();
+
+    expect(post({ action, session_token })).toEqual({ events: [
+      { timestamp: '2026-01-01T02:00:00.000Z', person: 'owner', place: '', action: 'location', latitude: 0, longitude: 12.34 },
+      { timestamp: '2026-01-01T01:00:00.000Z', person: 'example', place: 'office', action: 'leave' },
+      { timestamp: '2026-01-01T00:00:00.000Z', person: 'example', place: 'office', action: 'arrive' },
+    ] });
+    expect(JSON.stringify(events.rows)).toBe(before);
+    expect(JSON.stringify([...cache])).toBe(cacheBefore);
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('returns an empty list without creating a missing events sheet', () => {
+    expect(post({ action, session_token: exchange().session_token })).toEqual({ events: [] });
+    expect(sheets.has('events')).toBe(false);
+  });
+
+  it.each(['PRESENCE_OWNER_SCRIPT_ID', 'PRESENCE_OWNER_SPREADSHEET_ID'])(
+    'does not read events when %s pins a different deployment', (key) => {
+      const { session_token } = exchange();
+      props[key] = 'wrong-pin';
+      expect(post({ action, session_token })).toEqual({ status: 503, error: 'owner events unavailable' });
+    },
+  );
+
+  it('rejects missing, share, automation, expired and revoked credentials', () => {
+    const owner = exchange().session_token;
+    const share = get({ action: 'issue_share', session_token: owner }).share_token;
+    seedSession('owner_sessions', 'expired', { 2: new Date(TIME).toISOString() });
+    seedSession('owner_sessions', 'revoked', { 3: new Date(TIME).toISOString() });
+    for (const credentials of [
+      {}, { share_token: share }, { session_token: share },
+      { token: props.API_TOKEN }, { session_token: props.API_TOKEN },
+      { session_token: 'expired' }, { session_token: 'revoked' },
+    ]) {
+      expect(post({ action, ...credentials })).toEqual({ status: 401, error: 'unauthorized' });
+    }
+  });
+});
