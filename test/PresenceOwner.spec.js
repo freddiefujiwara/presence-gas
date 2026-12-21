@@ -232,6 +232,29 @@ describe('presenceReception_', () => {
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
+  it.each([15, 120])('ensures a new %i-minute reception without sending mail', (minutes) => {
+    expect(Code.presenceReception_('ensure', minutes)).toEqual(openShape(minutes));
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('preserves the original deadline, pending request and any result when already open', () => {
+    const deadline = TIME + 15 * 60 * 1000;
+    seedReception(deadline, {
+      pending: { id: REQUEST_ID, issued: TIME, expires: TIME + 120000 },
+    });
+    const current = cache.get('trip-location-v1');
+    const result = { value: '{}', ttl: 90 };
+    cache.set('trip-result-v1', result);
+    vi.setSystemTime(TIME + 60000);
+    expect(Code.presenceReception_('ensure', 120)).toEqual({
+      code: 'open', active: true, expiresAt: new Date(deadline).toISOString(), remainingSec: 840,
+    });
+    expect(Code.presenceReception_('ensure', 30)).toEqual({ code: 'invalid_duration' });
+    expect(cache.get('trip-location-v1')).toEqual(current);
+    expect(cache.get('trip-result-v1')).toEqual(result);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
   it('reopening replaces the deadline and discards any pending request', () => {
     seedReception(TIME + 15 * 60 * 1000, {
       pending: { id: REQUEST_ID, issued: TIME, expires: TIME + 120000 },

@@ -1405,6 +1405,7 @@ function exchangeSession_(idToken) {
 const PRESENCE_OWNER_ACTIONS = [
   'presence_reception_status',
   'presence_reception_open',
+  'presence_reception_ensure',
   'presence_reception_close',
   'presence_owner_draft',
   'presence_owner_start',
@@ -1498,9 +1499,10 @@ function presenceReceptionOpenResult_(expires, now) {
 }
 
 /**
- * presence_reception_status / _open / _close. The reception is the
+ * presence_reception_status / _open / _ensure / _close. The reception is the
  * shared TRIP_KEY entry: open replaces it with {expires} for the
- * chosen duration (15 or 120 minutes only) and drops any unread
+ * chosen duration (15 or 120 minutes only); ensure preserves an
+ * already-open entry. Opening a new reception drops any unread
  * result, close erases it and any unread result at once, and
  * status reports the remaining time (an expired entry is erased
  * and reported closed). None of these fetch a location or send
@@ -1514,7 +1516,8 @@ export function presenceReception_(action, durationMinutes) {
   if (!c) return { code: 'unavailable' };
   if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
   if (!presenceOwnerTokensOk_(c.p)) return { code: 'unavailable' };
-  if (action === 'open' && !PRESENCE_RECEPTION_DURATIONS.includes(durationMinutes)) {
+  const opens = action === 'open' || action === 'ensure';
+  if (opens && !PRESENCE_RECEPTION_DURATIONS.includes(durationMinutes)) {
     return { code: 'invalid_duration' };
   }
   const lock = LockService.getScriptLock();
@@ -1522,7 +1525,11 @@ export function presenceReception_(action, durationMinutes) {
   try {
     const now = Date.now();
     const cache = CacheService.getScriptCache();
-    if (action === 'open') {
+    if (opens) {
+      if (action === 'ensure') {
+        const existing = presenceReceptionState_(cache, now);
+        if (existing) return presenceReceptionOpenResult_(existing.expires, now);
+      }
       const expires = now + durationMinutes * 60 * 1000;
       cache.remove(TRIP_RESULT_KEY);
       cache.put(TRIP_KEY, JSON.stringify({ expires }), durationMinutes * 60);
