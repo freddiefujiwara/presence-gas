@@ -1066,7 +1066,7 @@ export function presenceOwnerStart_(approved) {
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, 120);
     try {
-      presenceOwnerSendWake_(c.p, d.from, d.to, 'Presence-Location: ' + r.requestId, d.body);
+      presenceOwnerSendWake_(c.p, d.to, 'Presence-Location: ' + r.requestId, d.body);
     } catch (_) {
       cache.remove(key);
       return { code: 'send_unknown' };
@@ -1080,15 +1080,20 @@ export function presenceOwnerStart_(approved) {
 /**
  * Sends the one wake mail through gmail-gas's existing bridge_send
  * action instead of MailApp, so this project holds no mail scope
- * and Gmail stays touched by gmail-gas alone. The draft's From is
- * passed along: gmail-gas only accepts it when it is the account
- * it sends as, so a mismatched sender fails closed instead of
- * sending from another address. bridge_send needs a locator
- * id/round; the subject carries the request ID exactly as before.
- * Throws unless gmail-gas confirms the send, so the caller
- * reports send_unknown and never retries on its own.
+ * and Gmail stays touched by gmail-gas alone. No From is passed:
+ * gmail-gas runs anonymously, where Session.getEffectiveUser()
+ * has no email, so its sender validation cannot recognise the
+ * account address and rejects it as an unknown sender (the wake
+ * mail then never leaves). The actual sender is the gmail-gas
+ * deploying account by construction; the approved draft's From
+ * and the owner/recipient properties still pin who the mail is
+ * shown as coming from and going to, and a recipient equal to
+ * the owner fails closed in presenceOwnerConfig_(). bridge_send
+ * needs a locator id/round; the subject carries the request ID
+ * exactly as before. Throws unless gmail-gas confirms the send,
+ * so the caller reports send_unknown and never retries on its own.
  */
-export function presenceOwnerSendWake_(props, from, to, subject, body) {
+export function presenceOwnerSendWake_(props, to, subject, body) {
   const response = UrlFetchApp.fetch(props.getProperty('GMAIL_GAS_URL'), {
     method: 'post',
     contentType: 'application/json',
@@ -1097,7 +1102,6 @@ export function presenceOwnerSendWake_(props, from, to, subject, body) {
       token: props.getProperty('GMAIL_GAS_TOKEN'),
       id: 'presence-owner-once',
       round: 1,
-      from: from,
       to: to,
       subject: subject,
       message: body,
