@@ -23,7 +23,7 @@ function makeSheet(rows = [], formulaRows = []) {
     rows,
     getLastRow: () => rows.length,
     getLastColumn: () => (rows[0] ? rows[0].length : 0),
-    appendRow: (row) => rows.push(row),
+    appendRow: (row) => rows.push(row.slice()),
     deleteRow: (row) => rows.splice(row - 1, 1),
     getDataRange: () => ({ getValues: () => rows }),
     getRange: (row, col, numRows, numCols) => ({
@@ -192,7 +192,7 @@ describe('exchange_session', () => {
     expect(Object.keys(res).sort()).toEqual(['expires_at', 'session_token', 'ttl_seconds']);
 
     const rows = sheets.get('owner_sessions').rows;
-    expect(rows[0]).toEqual(HEADERS);
+    expect(rows[0]).toEqual([...HEADERS, 'verified_email']);
     expect(rows[1][0]).toBe(hashOf(res.session_token));
     expect(rows[1][0]).not.toContain(res.session_token);
     expect(rows[1].slice(1)).toEqual([
@@ -201,6 +201,7 @@ describe('exchange_session', () => {
       '',
       0,
       '',
+      OWNER,
     ]);
     const [url, options] = global.UrlFetchApp.fetch.mock.calls[0];
     expect(url).toBe(
@@ -839,6 +840,162 @@ describe('presence_owner_events', () => {
       { share_token: 'unknown-share' }, { share_token: 'expired-share' }, { share_token: 'revoked-share' },
     ]) {
       expect(post({ action, ...credentials })).toEqual({ status: 401, error: 'unauthorized' });
+    }
+  });
+});
+
+describe('private history places', () => {
+  const registration = 'presence_owner_register_place';
+  const registry = 'PRESENCE_HISTORY_REGISTERED_PLACES';
+  const lookups = 'PRESENCE_HISTORY_GSI_LOOKUPS';
+  const header = ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'];
+  const a = '2026-01-01T14:59:00Z';
+  const b = '2026-01-01T15:01:00Z';
+  const visit = (date, lat, lng) => [date, 'owner', '', 'location', lat, lng];
+  const pair = [visit(a, 10.0001, 20.0001), visit(b, 10.0002, 20.0002)];
+  const point = { action: registration, name: '  図書館  ', latitude: 0, longitude: 0 };
+  const history = (session_token) => post({ action: 'presence_owner_events', resolvePlaces: true, session_token });
+  const write = (session_token, patch = {}) => post({ ...point, session_token, ...patch });
+  const install = (rows) => sheets.set('events', makeSheet([header.slice(), ...rows]));
+  const signIn = (email = OWNER) => {
+    props.PRESENCE_HISTORY_REGISTRATION_EMAIL = ` ${OWNER.toUpperCase()} `;
+    tokeninfo.payload.email = email;
+    return exchange().session_token;
+  };
+
+  it('writes a private registration only for the actual configured Google user; never for another allowed login, share or API token', () => {
+    const other = signIn('other@example.com');
+    const { share_token } = get({ action: 'issue_share', session_token: other });
+    expect(write(other)).toEqual({ status: 403, code: 'unavailable' });
+    expect(write(undefined, { share_token, token: props.API_TOKEN })).toEqual({ status: 403, code: 'unavailable' });
+    expect(props[registry]).toBeUndefined();
+    const session = signIn();
+    expect(write(session)).toEqual({ ok: true });
+    expect(write(session)).toEqual({ ok: true });
+    expect(write(session, { latitude: 1 })).toEqual({ status: 409, code: 'duplicate_name' });
+    expect(history(other)).toEqual({ events: [] });
+    expect(post({ action: 'presence_owner_events', share_token, resolvePlaces: true })).toEqual({ events: [] });
+    expect(JSON.parse(props[registry])).toEqual([['図書館', [0, 0]]]);
+  });
+
+  it('rejects old sessions for the new feature, and defaults only to a sole allowlisted address', () => {
+    seedSession('owner_sessions', 'legacy');
+    expect(write('legacy').status).toBe(403);
+    expect(history('legacy')).toEqual({ events: [] });
+    props.AVAILABLE_GMAILS = OWNER;
+    expect(history('legacy')).toEqual({ events: [], placesAccess: 'reauthenticate' });
+    expect(history(exchange().session_token)).toEqual({ events: [], placesAccess: 'allowed' });
+    props.PRESENCE_HISTORY_REGISTRATION_EMAIL = 'not-allowed@example.com';
+    expect(history('legacy')).toEqual({ events: [] });
+  });
+
+  it('validates input, deployment pins, lock, quota and corrupt data', () => {
+    const session = signIn();
+    for (const patch of [
+      { name: null }, { name: '' }, { name: 'a'.repeat(41) }, { name: 'a\nb' },
+      { latitude: '0' }, { longitude: null }, { latitude: 91 }, { longitude: 181 },
+    ]) expect(write(session, patch)).toEqual({ status: 400, code: 'invalid_place' });
+    const releaseLock = vi.fn();
+    LockService.getScriptLock = () => ({ tryLock: () => false, releaseLock });
+    expect(write(session)).toEqual({ status: 503, code: 'busy' });
+    LockService.getScriptLock = () => ({ tryLock: () => true, releaseLock });
+    props[registry] = JSON.stringify(Array.from({ length: 40 }, (_, i) => [`old${i}`, [1, i]]));
+    expect(write(session)).toEqual({ status: 409, code: 'place_limit' });
+    props[registry] = 'broken';
+    expect(write(session)).toEqual({ status: 503, code: 'unavailable' });
+    expect(releaseLock).toHaveBeenCalledTimes(2);
+    props.PRESENCE_OWNER_SCRIPT_ID = 'other-script';
+    expect(write(session)).toEqual({ status: 503, code: 'unavailable' });
+    props.PRESENCE_OWNER_SCRIPT_ID = 'dummy-script';
+    props.PRESENCE_OWNER_SPREADSHEET_ID = 'other-sheet';
+    expect(write(session)).toEqual({ status: 503, code: 'unavailable' });
+  });
+
+  it('prefers a nearest private name, then an existing preset, and ignores non-owner, invalid and isolated measurements', () => {
+    const session = signIn();
+    write(session);
+    write(session, { name: 'nearest', latitude: 0.0001 });
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = '{"home":[1,2]}';
+    props.PRESENCE_HISTORY_OWNER_NAME = 'other';
+    install([
+      visit(a, 0.0001, 0), visit(b, 1, 2), visit(a, 90, 181), visit(a, 0),
+      visit(a, 50, 50), visit(a, 50.0001, 50.0001), visit('invalid', 50, 50),
+      [b, 'other', 'iphone', 'location', 50, 50], [b, 'owner', 'iphone', 'arrive', 50, 50],
+    ]);
+    const before = JSON.stringify(sheets.get('events').rows);
+    UrlFetchApp.fetch.mockClear();
+    const response = history(session);
+    expect(response.events.filter(e => e.resolvedPlace).map(e => e.resolvedPlace)).toEqual([
+      { name: 'home', source: 'preset' }, { name: 'nearest', source: 'registered' },
+    ]);
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(JSON.stringify(sheets.get('events').rows)).toBe(before);
+  });
+
+  it('queries only one rounded repeat-cluster centre per read and reuses the saved town instead of sending it again', () => {
+    const session = signIn();
+    install([...pair, visit(a, 1.0002, 2.0001), visit(b, 1.0001, 2.0001)]);
+    UrlFetchApp.fetch.mockClear().mockReturnValue({
+      getResponseCode: () => 200, getContentText: () => '{"results":{"muniCd":"00000","lv01Nm":"  町一丁目  "}}',
+    });
+    expect(history(session).events.filter(e => e.resolvedPlace).map(e => e.resolvedPlace)).toEqual([
+      { name: '町一丁目', source: 'gsi' }, { name: '町一丁目', source: 'gsi' },
+    ]);
+    expect(UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    expect(UrlFetchApp.fetch).toHaveBeenCalledWith(
+      'https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress?lat=10.000&lon=20.000',
+      { followRedirects: false, muteHttpExceptions: true },
+    );
+    expect(history(session).events.filter(e => e.resolvedPlace)).toHaveLength(4);
+    expect(history(session).events.filter(e => e.resolvedPlace)).toHaveLength(4);
+    expect(UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+    write(session, { latitude: 10, longitude: 20 });
+    expect(history(session).events[0].resolvedPlace).toEqual({ name: '図書館', source: 'registered' });
+  });
+
+  it.each([[503, '{}'], [200, '{broken'], [200, '{}'], [200, '{"results":{"lv01Nm":2}}']])(
+    'does not retry or lose history on GSI response %s/%s', (status, text) => {
+      const session = signIn();
+      install(pair);
+      UrlFetchApp.fetch.mockClear().mockReturnValue({ getResponseCode: () => status, getContentText: () => text });
+      expect(history(session).events.every(e => !e.resolvedPlace)).toBe(true);
+      expect(history(session).events).toHaveLength(2);
+      expect(UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('fails closed with corrupted or full lookup storage and respects state changed while taking the lock', () => {
+    const session = signIn();
+    install(pair);
+    UrlFetchApp.fetch.mockClear();
+    props[lookups] = 'bad json';
+    expect(history(session).events).toHaveLength(2);
+    const full = JSON.stringify(Array.from({ length: 60 }, (_, i) => [`0.000,${i}.000`, '']));
+    props[lookups] = full;
+    history(session);
+    delete props[lookups];
+    LockService.getScriptLock = () => ({ tryLock: () => false });
+    history(session);
+    for (const concurrent of [full, '[["10.000,20.000","町"]]']) {
+      LockService.getScriptLock = () => ({ tryLock: () => { props[lookups] = concurrent; return true; }, releaseLock() {} });
+      history(session);
+      delete props[lookups];
+    }
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('handles a concurrent update while saving a returned town', () => {
+    const session = signIn();
+    install(pair);
+    UrlFetchApp.fetch.mockReturnValue({ getResponseCode: () => 200, getContentText: () => '{"results":{"lv01Nm":"町"}}' });
+    for (const mode of ['busy', 'cleared']) {
+      delete props[lookups];
+      const tryLock = vi.fn().mockReturnValueOnce(true).mockImplementationOnce(() => {
+        if (mode === 'cleared') { delete props[lookups]; return true; }
+        return false;
+      });
+      LockService.getScriptLock = () => ({ tryLock, releaseLock() {} });
+      expect(history(session).events[0].resolvedPlace.name).toBe('町');
     }
   });
 });
