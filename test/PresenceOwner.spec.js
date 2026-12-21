@@ -479,7 +479,7 @@ describe('presenceOwnerStart_', () => {
     const started = Code.presenceOwnerStart_(draft);
     expect(started.code).toBe('waiting');
     expect(started.requestId).toBe(REQUEST_ID);
-    expect(started.expiresAt).toBe(new Date(TIME + 120000).toISOString());
+    expect(started.expiresAt).toBe(new Date(TIME + 300000).toISOString());
     expect(Code.presenceReception_('status')).toEqual({
       code: 'open',
       active: true,
@@ -487,7 +487,7 @@ describe('presenceOwnerStart_', () => {
       remainingSec: 900,
     });
     expect(cache.get(`presence-owner-request:${REQUEST_ID}`))
-      .toEqual({ value: OWNER, ttl: 120 });
+      .toEqual({ value: OWNER, ttl: 300 });
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
     const [url, options] = global.UrlFetchApp.fetch.mock.calls[0];
     expect(url).toBe(props.GMAIL_GAS_URL);
