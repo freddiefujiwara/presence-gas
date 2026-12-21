@@ -505,9 +505,47 @@ function readOwnerEvents_() {
     return { status: 503, error: 'owner events unavailable' };
   }
   const sheet = SpreadsheetApp.openById(id).getSheetByName(SHEET_NAME);
-  const events = sheet ? readRows(sheet).filter((row) => row.timestamp) : [];
+  if (!sheet) return { events: [] };
+  const alias = (props.getProperty('PRESENCE_HISTORY_OWNER_NAME') || '').trim();
+  const places = readHistoryPlaceCoordinates_(props);
+  const events = readRows(sheet).filter((row) => row.timestamp).map((row) => {
+    const isOwner = row.person === 'owner';
+    const isIphoneLocation = isOwner && row.action === 'location' && !row.place;
+    const event = {
+      ...row,
+      person: isOwner && alias ? alias : row.person,
+      place: isIphoneLocation ? 'iphone' : row.place
+    };
+    const center = places.get(row.place);
+    if (center && row.action !== 'location' && row.latitude === undefined && row.longitude === undefined) {
+      [event.latitude, event.longitude] = center;
+      event.coordinateSource = 'preset';
+    }
+    return event;
+  });
   events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   return { events: events };
+}
+
+// Private deployment config, used only in the owner history response.
+function readHistoryPlaceCoordinates_(props) {
+  const places = new Map();
+  let config;
+  try {
+    config = JSON.parse(props.getProperty('PRESENCE_HISTORY_PLACE_COORDINATES') || '{}');
+  } catch (err) {
+    return places;
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return places;
+  for (const place of ['home', 'work', 'school']) {
+    const center = config[place];
+    if (!Array.isArray(center) || center.length !== 2) continue;
+    const [lat, lng] = center;
+    if (Number.isFinite(lat) && Math.abs(lat) <= 90 && Number.isFinite(lng) && Math.abs(lng) <= 180) {
+      places.set(place, center);
+    }
+  }
+  return places;
 }
 
 function parseSince(value) {

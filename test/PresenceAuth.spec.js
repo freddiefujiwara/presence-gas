@@ -614,7 +614,7 @@ describe('presence_owner_events', () => {
     vi.mocked(UrlFetchApp.fetch).mockClear();
 
     expect(post({ action, session_token })).toEqual({ events: [
-      { timestamp: '2026-01-01T02:00:00.000Z', person: 'owner', place: '', action: 'location', latitude: 0, longitude: 12.34 },
+      { timestamp: '2026-01-01T02:00:00.000Z', person: 'owner', place: 'iphone', action: 'location', latitude: 0, longitude: 12.34 },
       { timestamp: '2026-01-01T01:00:00.000Z', person: 'example', place: 'office', action: 'leave' },
       { timestamp: '2026-01-01T00:00:00.000Z', person: 'example', place: 'office', action: 'arrive' },
     ] });
@@ -622,6 +622,57 @@ describe('presence_owner_events', () => {
     expect(JSON.stringify([...cache])).toBe(cacheBefore);
     expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
+
+  it('uses private history labels and preset points without changing stored events or other API responses', () => {
+    const { session_token } = exchange();
+    props.PRESENCE_HISTORY_OWNER_NAME = ' example-user ';
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = JSON.stringify({
+      home: [10, 20], work: [0, 0], school: [30, 40], iphone: [50, 60]
+    });
+    const events = makeSheet([
+      ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'],
+      ['2026-01-01T01:00:00.000Z', 'owner', 'home', 'arrive'],
+      ['2026-01-01T02:00:00.000Z', 'owner', 'work', 'leave'],
+      ['2026-01-01T03:00:00.000Z', 'other', 'school', 'arrive'],
+      ['2026-01-01T04:00:00.000Z', 'owner', 'home', 'arrive', 12, 34],
+      ['2026-01-01T05:00:00.000Z', 'owner', '', 'location', 1, 2],
+      ['2026-01-01T06:00:00.000Z', 'other', '', 'location'],
+      ['2026-01-01T07:00:00.000Z', 'owner', 'work', 'location'],
+    ]);
+    sheets.set('events', events);
+    const before = JSON.stringify(events.rows);
+    const raw = get({ token: props.API_TOKEN, person: 'owner', events: 'true' });
+    expect(post({ action, session_token }).events.map(({ timestamp, ...entry }) => entry)).toEqual([
+      { person: 'example-user', place: 'work', action: 'location' },
+      { person: 'other', place: '', action: 'location' },
+      { person: 'example-user', place: 'iphone', action: 'location', latitude: 1, longitude: 2 },
+      { person: 'example-user', place: 'home', action: 'arrive', latitude: 12, longitude: 34 },
+      { person: 'other', place: 'school', action: 'arrive', latitude: 30, longitude: 40, coordinateSource: 'preset' },
+      { person: 'example-user', place: 'work', action: 'leave', latitude: 0, longitude: 0, coordinateSource: 'preset' },
+      { person: 'example-user', place: 'home', action: 'arrive', latitude: 10, longitude: 20, coordinateSource: 'preset' },
+    ]);
+    expect(JSON.stringify(events.rows)).toBe(before);
+    expect(get({ token: props.API_TOKEN, person: 'owner', events: 'true' })).toEqual(raw);
+    expect(JSON.stringify(raw)).not.toContain('example-user');
+    expect(JSON.stringify(raw)).not.toContain('coordinateSource');
+  });
+
+  it.each(['not JSON', 'null', '[]', '{"home":[91,1],"work":[1,181],"school":["0",0]}'])(
+    'falls back to stored values when the private preset config is invalid: %s', (config) => {
+      props.PRESENCE_HISTORY_PLACE_COORDINATES = config;
+      sheets.set('events', makeSheet([
+        ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'],
+        ...['home', 'work', 'school'].map((place) => ['2026-01-01T01:00:00.000Z', 'owner', place, 'arrive']),
+      ]));
+      const { events } = post({ action, session_token: exchange().session_token });
+      expect(events).toHaveLength(3);
+      for (const event of events) {
+        expect(event.person).toBe('owner');
+        expect(event).not.toHaveProperty('latitude');
+        expect(event).not.toHaveProperty('longitude');
+      }
+    }
+  );
 
   it('returns an empty list without creating a missing events sheet', () => {
     expect(post({ action, session_token: exchange().session_token })).toEqual({ events: [] });
