@@ -9,6 +9,9 @@ Writers are iPhone Shortcut automations ("arrived home", "left home",
 know where someone is right now (for example, whether the tatami-room
 speaker should ring).
 
+
+`POST {action: "presence_owner_events", session_token: "…"}` は、Googleログイン済みのオーナーセッションに限り、`events` シートを日時の新しい順で返します。マジックリンクや `API_TOKEN` は対象外です。受付・位置取得・メール送信は実行せず、`events` シートも更新しません。既存の `PRESENCE_OWNER_SCRIPT_ID` と `PRESENCE_OWNER_SPREADSHEET_ID` が現在のプロジェクト・シートを指す場合のみ利用できます。座標はシートに記録がある行だけに含まれます。
+
 ## Storage
 
 ### Optional: on-demand trip location from iPhone

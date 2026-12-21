@@ -130,6 +130,12 @@ export function doPost(e) {
   if (body && typeof body.action === 'string' && body.action.startsWith('trip_')) {
     return createJsonResponse(handleTripLocation(body));
   }
+  if (body.action === 'presence_owner_events') {
+    if (!validateOwnerToken_(body.session_token)) {
+      return createJsonResponse({ status: 401, error: 'unauthorized' });
+    }
+    return createJsonResponse(readOwnerEvents_());
+  }
   if (body && PRESENCE_OWNER_ACTIONS.includes(body.action)) {
     return createJsonResponse(handlePresenceOwnerAction_(body));
   }
@@ -487,6 +493,20 @@ export function readEvents(person, since) {
     .filter((row) => !person || row.person === person)
     .filter((row) => sinceMs === null || new Date(row.timestamp).getTime() >= sinceMs)
     .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+  return { events: events };
+}
+
+// Do not initialize, migrate or prune the events sheet when viewing history.
+function readOwnerEvents_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('SPREADSHEET_ID');
+  if (ScriptApp.getScriptId() !== props.getProperty('PRESENCE_OWNER_SCRIPT_ID') ||
+      id !== props.getProperty('PRESENCE_OWNER_SPREADSHEET_ID')) {
+    return { status: 503, error: 'owner events unavailable' };
+  }
+  const sheet = SpreadsheetApp.openById(id).getSheetByName(SHEET_NAME);
+  const events = sheet ? readRows(sheet).filter((row) => row.timestamp) : [];
+  events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   return { events: events };
 }
 
