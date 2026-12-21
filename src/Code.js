@@ -88,10 +88,17 @@ const BACKFILL_BATCH_SIZE = 200;
 const RETENTION_DAYS = 90;
 const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const ACTIONS = ['arrive', 'leave'];
+const PLACE_CANDIDATE_LIST = 'presence_owner_list_place_candidates';
+const PLACE_CANDIDATE_REGISTER = 'presence_owner_register_place_candidate';
+const PLACE_CANDIDATE_DISMISS = 'presence_owner_dismiss_place_candidate';
+const PLACE_CANDIDATE_ACTIONS = [PLACE_CANDIDATE_LIST, PLACE_CANDIDATE_REGISTER, PLACE_CANDIDATE_DISMISS];
 const NAME_PATTERN = /^[a-zA-Z0-9_.-]{1,32}$/;
 
 export function doGet(e) {
   const params = (e && e.parameter) || {};
+  if (PLACE_CANDIDATE_ACTIONS.includes(params.action)) {
+    return createJsonResponse({ status: 405, code: 'method_not_allowed' });
+  }
   if (params.action === 'exchange_session') {
     return createJsonResponse(exchangeSession_(params.id_token));
   }
@@ -129,6 +136,9 @@ export function doPost(e) {
   }
   if (body.action === 'issue_share' || body.action === 'revoke_share') {
     return createJsonResponse(manageShareSession_(body));
+  }
+  if (PLACE_CANDIDATE_ACTIONS.includes(body.action)) {
+    return createJsonResponse(handlePlaceCandidate_(body));
   }
   if (body.action === 'presence_owner_events' || body.action === 'presence_owner_register_place') {
     const owner = validateOwnerToken_(body.session_token);
@@ -597,8 +607,8 @@ function registerHistoryPlace_({ name, latitude, longitude }) {
       id !== props.getProperty('PRESENCE_OWNER_SPREADSHEET_ID')) {
     return { status: 503, code: 'unavailable' };
   }
-  const label = typeof name === 'string' ? name.trim() : '';
-  if (!label || label.length > 40 || /[\x00-\x1f\x7f]/.test(label) || !validPoint_(latitude, longitude)) {
+  const label = historyPlaceLabel_(name);
+  if (!label || !validPoint_(latitude, longitude)) {
     return { status: 400, code: 'invalid_place' };
   }
   const lock = LockService.getScriptLock();
@@ -612,6 +622,11 @@ function registerHistoryPlace_({ name, latitude, longitude }) {
     lock.releaseLock();
   }
   return result;
+}
+
+function historyPlaceLabel_(name) {
+  const label = typeof name === 'string' ? name.trim() : '';
+  return label && label.length <= 40 && !/[\x00-\x1f\x7f]/.test(label) ? label : '';
 }
 
 function addHistoryPlace_(props, label, latitude, longitude) {
@@ -643,6 +658,150 @@ function nearestHistoryPlace_(event, places) {
     }
   }
   return nearest;
+}
+
+function historyCellKey_(lat, lng) {
+  return [lat, lng].map(value => (Math.round(value * 1000) / 1000).toFixed(3)).join(',');
+}
+
+function historyJstDay_(ms) {
+  return new Date(ms + 9 * 3600000).toISOString().slice(0, 10);
+}
+
+const DISMISSED_CELLS = 'PRESENCE_HISTORY_DISMISSED_CELLS_V1';
+const DISMISSED_CELL_LIMIT = 200;
+const CANDIDATE_LIMIT = 5;
+const CANDIDATE_TTL_SECONDS = 600;
+const CANDIDATE_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function candidateCellPoint_(key) {
+  const [latitude, longitude] = key.split(',').map(Number);
+  return { latitude, longitude };
+}
+
+function isCandidateCellKey_(key) {
+  if (typeof key !== 'string') return false;
+  const { latitude, longitude } = candidateCellPoint_(key);
+  return validPoint_(latitude, longitude) && (latitude !== 0 || longitude !== 0) &&
+    historyCellKey_(latitude, longitude) === key;
+}
+
+function readDismissedCells_(props) {
+  const keys = JSON.parse(props.getProperty(DISMISSED_CELLS) || '[]');
+  if (!Array.isArray(keys) || keys.length > DISMISSED_CELL_LIMIT || !keys.every(isCandidateCellKey_)) {
+    throw new Error('Invalid dismissed history cells');
+  }
+  return new Map(keys.map(key => {
+    const { latitude, longitude } = candidateCellPoint_(key);
+    return [key, [latitude, longitude]];
+  }));
+}
+
+function candidateDismissed_(key, dismissed) {
+  return dismissed.has(key) || Boolean(nearestHistoryPlace_(candidateCellPoint_(key), dismissed));
+}
+
+function collectPlaceCandidates_(props, id, dismissed, keyOnly) {
+  const sheet = SpreadsheetApp.openById(id).getSheetByName(SHEET_NAME);
+  if (!sheet) return [];
+  const places = historyProperty_(props, REGISTERED_PLACES);
+  const presets = readHistoryPlaceCoordinates_(props);
+  const now = Date.now();
+  const cells = new Map();
+  for (const row of readRows(sheet, true)) {
+    if (row.person !== 'owner' || row.action !== 'location' || row.place !== '' ||
+        row.coordinateSource === HISTORY_PRESET || !validPoint_(row.latitude, row.longitude) ||
+        (row.latitude === 0 && row.longitude === 0)) continue;
+    const ms = Date.parse(row.timestamp);
+    if (!Number.isFinite(ms) || ms < now - RETENTION_MS || ms > now) continue;
+    const key = historyCellKey_(row.latitude, row.longitude);
+    if ((keyOnly && key !== keyOnly) || key === '0.000,0.000') continue;
+    if (!cells.has(key)) {
+      cells.set(key, candidateDismissed_(key, dismissed) ? null : { key, records: new Set(), days: new Set(), newestDay: '' });
+    }
+    const cell = cells.get(key);
+    if (!cell || cell.records.has(ms) || nearestHistoryPlace_(row, places) || nearestHistoryPlace_(row, presets)) continue;
+    const day = historyJstDay_(ms);
+    cell.records.add(ms);
+    cell.days.add(day);
+    if (day > cell.newestDay) cell.newestDay = day;
+  }
+  return [...cells.values()].filter(cell => cell && cell.days.size >= 2)
+    .sort((a, b) => b.days.size - a.days.size || b.newestDay.localeCompare(a.newestDay) ||
+      (a.key < b.key ? -1 : 1));
+}
+
+function handlePlaceCandidate_(body) {
+  const unauthorized = { status: 401, code: 'unauthorized' };
+  const unavailable = { status: 503, code: 'unavailable' };
+  const stale = { status: 409, code: 'stale_candidate' };
+  if (typeof body.session_token !== 'string' || !body.session_token) return unauthorized;
+  const props = PropertiesService.getScriptProperties();
+  let lock;
+  try {
+    const spreadsheetId = props.getProperty('SPREADSHEET_ID');
+    if (!spreadsheetId || ScriptApp.getScriptId() !== props.getProperty('PRESENCE_OWNER_SCRIPT_ID') ||
+        spreadsheetId !== props.getProperty('PRESENCE_OWNER_SPREADSHEET_ID')) return unavailable;
+    const isList = body.action === PLACE_CANDIDATE_LIST;
+    if (!isList) {
+      const scriptLock = LockService.getScriptLock();
+      if (!scriptLock.tryLock(1000)) return { status: 503, code: 'busy' };
+      lock = scriptLock;
+    }
+    const owner = validateOwnerToken_(body.session_token);
+    if (!owner) return unauthorized;
+    const access = historyPlacesAccess_(owner, false);
+    if (access !== 'allowed') return { status: 403, code: access === 'reauthenticate' ? access : 'unavailable' };
+
+    const cache = CacheService.getScriptCache();
+    const prefix = `presence-candidate-v1:${hashSessionToken_(body.session_token)}:`;
+    const dismissed = readDismissedCells_(props);
+    if (isList) {
+      const cells = collectPlaceCandidates_(props, spreadsheetId, dismissed).slice(0, CANDIDATE_LIMIT);
+      let lookups;
+      try {
+        // The GSI cache is only a display hint. No lookup on a miss.
+        lookups = historyProperty_(props, GSI_LOOKUPS);
+      } catch {
+        lookups = new Map();
+      }
+      const handles = {};
+      const candidates = cells.map(cell => {
+        const id = Utilities.getUuid().toLowerCase();
+        handles[prefix + id] = cell.key;
+        const result = { id, count: cell.records.size, dayCount: cell.days.size };
+        const town = lookups.get(cell.key);
+        if (typeof town === 'string' && town.trim()) result.optionalTownHint = town.trim().slice(0, 40);
+        return result;
+      });
+      if (cells.length) cache.putAll(handles, CANDIDATE_TTL_SECONDS);
+      return { ok: true, candidates };
+    }
+
+    if (typeof body.id !== 'string' || !CANDIDATE_ID_PATTERN.test(body.id)) return stale;
+    const key = cache.get(prefix + body.id);
+    if (!isCandidateCellKey_(key)) return stale;
+    const isDismiss = body.action === PLACE_CANDIDATE_DISMISS;
+    const label = isDismiss ? '' : historyPlaceLabel_(body.name);
+    if (!isDismiss && !label) return { status: 400, code: 'invalid_place' };
+    // Retries with a valid handle succeed without rewriting an existing dismissal.
+    if (isDismiss && candidateDismissed_(key, dismissed)) return { ok: true };
+    // Re-read eligibility while holding the same lock as the existing writes.
+    if (!collectPlaceCandidates_(props, spreadsheetId, dismissed, key).length) return stale;
+    if (isDismiss) {
+      if (dismissed.size >= DISMISSED_CELL_LIMIT) return { status: 409, code: 'dismissal_limit' };
+      // At most 200 canonical ASCII coordinate pairs fit well within 9 KB.
+      props.setProperty(DISMISSED_CELLS, JSON.stringify([...dismissed.keys(), key]));
+      return { ok: true };
+    }
+    const { latitude, longitude } = candidateCellPoint_(key);
+    return addHistoryPlace_(props, label, latitude, longitude);
+  } catch {
+    // Return the same error for configuration and backend failures.
+  } finally {
+    if (lock) lock.releaseLock();
+  }
+  return unavailable;
 }
 
 function gsiTown_(key) {
@@ -682,8 +841,8 @@ function resolveHistoryPlaces_(events, props, presets, ownerIphoneEvents) {
       }
       // A rounded cell centre is not a raw row coordinate. Require distinct
       // JST dates so repeated samples on a single visit are not sent.
-      const key = `${(Math.round(event.latitude * 1000) / 1000).toFixed(3)},${(Math.round(event.longitude * 1000) / 1000).toFixed(3)}`;
-      const day = new Date(Date.parse(event.timestamp) + 9 * 3600000).toISOString().slice(0, 10);
+      const key = historyCellKey_(event.latitude, event.longitude);
+      const day = historyJstDay_(Date.parse(event.timestamp));
       if (!clusters.has(key)) clusters.set(key, { days: new Set(), events: [] });
       const cluster = clusters.get(key);
       cluster.days.add(day);
