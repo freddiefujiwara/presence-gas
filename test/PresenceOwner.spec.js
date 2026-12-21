@@ -499,7 +499,6 @@ describe('presenceOwnerStart_', () => {
       token: props.GMAIL_GAS_TOKEN,
       id: 'presence-owner-once',
       round: 1,
-      from: OWNER,
       to: RECIPIENT,
       subject: `Presence-Location: ${REQUEST_ID}`,
       message: draft.body,
@@ -633,14 +632,17 @@ describe('presenceOwnerStart_', () => {
 
 describe('presenceOwnerSendWake_', () => {
   const send = () => Code.presenceOwnerSendWake_(
-    PropertiesService.getScriptProperties(), OWNER, RECIPIENT, 'Subject', 'Body',
+    PropertiesService.getScriptProperties(), RECIPIENT, 'Subject', 'Body',
   );
 
-  it('passes the draft sender and recipient to gmail-gas', () => {
+  it('passes no sender gmail-gas cannot validate anonymously', () => {
+    // Regression: passing the draft From made gmail-gas reject the
+    // wake mail, because anonymous execution gives it no account
+    // email to recognise the sender against.
     send();
     const [, options] = global.UrlFetchApp.fetch.mock.calls[0];
     const payload = JSON.parse(options.payload);
-    expect(payload.from).toBe(OWNER);
+    expect(payload).not.toHaveProperty('from');
     expect(payload.to).toBe(RECIPIENT);
   });
 
