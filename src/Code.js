@@ -79,10 +79,12 @@
  */
 
 const SHEET_NAME = 'events';
-// latitude/longitude are filled only on owner coarse-location rows
-// (action 'location', person 'owner', place empty), which used to
-// live in a separate owner_location_once sheet.
+// A seventh coordinate_source column is added only when historical
+// reference points are persisted by the editor migration.
 const HEADER = ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'];
+const HISTORY_SOURCE_HEADER = 'coordinate_source';
+const HISTORY_PRESET = 'preset';
+const BACKFILL_BATCH_SIZE = 200;
 const RETENTION_DAYS = 90;
 const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const ACTIONS = ['arrive', 'leave'];
@@ -508,7 +510,7 @@ function readOwnerEvents_() {
   if (!sheet) return { events: [] };
   const alias = (props.getProperty('PRESENCE_HISTORY_OWNER_NAME') || '').trim();
   const places = readHistoryPlaceCoordinates_(props);
-  const events = readRows(sheet).filter((row) => row.timestamp).map((row) => {
+  const events = readRows(sheet, true).filter((row) => row.timestamp).map((row) => {
     const isOwner = row.person === 'owner';
     const isIphoneLocation = isOwner && row.action === 'location' && !row.place;
     const event = {
@@ -517,9 +519,9 @@ function readOwnerEvents_() {
       place: isIphoneLocation ? 'iphone' : row.place
     };
     const center = places.get(row.place);
-    if (center && row.action !== 'location' && row.latitude === undefined && row.longitude === undefined) {
+    if (center && ACTIONS.includes(row.action) && row.latitude === undefined && row.longitude === undefined) {
       [event.latitude, event.longitude] = center;
-      event.coordinateSource = 'preset';
+      event.coordinateSource = HISTORY_PRESET;
     }
     return event;
   });
@@ -546,6 +548,85 @@ function readHistoryPlaceCoordinates_(props) {
     }
   }
   return places;
+}
+
+// Editor-only operations: never route these through doGet/doPost. Logs
+// contain counts, not event data. Re-running a completed batch is safe.
+export function previewHistoryPresetBackfill() {
+  const result = backfillHistoryPresets_(false);
+  console.log(JSON.stringify(result));
+  return result;
+}
+
+export function applyHistoryPresetBackfill() {
+  const result = backfillHistoryPresets_(true);
+  console.log(JSON.stringify(result));
+  return result;
+}
+
+function backfillHistoryPresets_(apply) {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('SPREADSHEET_ID');
+  if (!id || ScriptApp.getScriptId() !== props.getProperty('PRESENCE_OWNER_SCRIPT_ID') ||
+      id !== props.getProperty('PRESENCE_OWNER_SPREADSHEET_ID')) {
+    throw new Error('History backfill: deployment pin mismatch');
+  }
+  const places = readHistoryPlaceCoordinates_(props);
+  if (places.size !== 3) throw new Error('History backfill: all three private presets are required');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    const sheet = SpreadsheetApp.openById(id).getSheetByName(SHEET_NAME);
+    const eligible = { home: 0, work: 0, school: 0 };
+    const written = { home: 0, work: 0, school: 0 };
+    const result = { eligible, written, remaining: 0 };
+    if (!sheet || sheet.getLastRow() <= 1) return result;
+    const range = sheet.getRange(1, 1, sheet.getLastRow(), 7);
+    const values = range.getValues();
+    const formulas = range.getFormulas();
+    const populated = (value) => value !== '' && value !== null && value !== undefined;
+    if (HEADER.some((name, i) => values[0][i] !== name) || populated(formulas[0][6]) ||
+        (populated(values[0][6]) && values[0][6] !== HISTORY_SOURCE_HEADER) ||
+        (!populated(values[0][6]) && values.slice(1).some((row, i) =>
+          populated(row[6]) || populated(formulas[i + 1][6])))) {
+      throw new Error('History backfill: unexpected sheet columns');
+    }
+
+    const batch = [];
+    for (let i = 1; i < values.length; i++) {
+      const row = values[i];
+      const place = row[2];
+      if (!populated(row[0]) || !Number.isFinite(new Date(row[0]).getTime()) || !populated(row[1]) ||
+          !ACTIONS.includes(row[3]) || !places.has(place) ||
+          row.slice(4, 7).some(populated) || formulas[i].slice(4, 7).some(populated)) continue;
+      eligible[place]++;
+      result.remaining++;
+      if (apply && batch.length < BACKFILL_BATCH_SIZE) {
+        batch.push({ row: i + 1, place, values: [...places.get(place), HISTORY_PRESET] });
+      }
+    }
+    if (!batch.length) return result;
+    if (values[0][6] !== HISTORY_SOURCE_HEADER) sheet.getRange(1, 7).setValue(HISTORY_SOURCE_HEADER);
+    // Contiguous rows can be written as a block. Never rewrite an untouched row.
+    for (let i = 0; i < batch.length;) {
+      let end = i + 1;
+      while (end < batch.length && batch[end].row === batch[end - 1].row + 1) end++;
+      const records = batch.slice(i, end).map((entry) => entry.values);
+      sheet.getRange(batch[i].row, 5, records.length, 3).setValues(records);
+      i = end;
+    }
+    SpreadsheetApp.flush();
+    const verified = range.getValues();
+    if (verified[0][6] !== HISTORY_SOURCE_HEADER || batch.some((entry) =>
+      entry.values.some((value, i) => verified[entry.row - 1][i + 4] !== value))) {
+      throw new Error('History backfill: write-back check failed');
+    }
+    for (const entry of batch) written[entry.place]++;
+    result.remaining -= batch.length;
+    return result;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function parseSince(value) {
@@ -648,12 +729,13 @@ function getEventsSheet() {
   return sheet;
 }
 
-function readRows(sheet) {
+function readRows(sheet, includePresets = false) {
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) {
     return [];
   }
-  const values = sheet.getRange(2, 1, lastRow - 1, 6).getValues();
+  const hasSources = sheet.getRange(1, 7).getValue() === HISTORY_SOURCE_HEADER;
+  const values = sheet.getRange(2, 1, lastRow - 1, hasSources ? 7 : 6).getValues();
   return values.map((row) => {
     const event = {
       timestamp: row[0] instanceof Date ? row[0].toISOString() : String(row[0]),
@@ -661,9 +743,11 @@ function readRows(sheet) {
       place: String(row[2]),
       action: String(row[3])
     };
-    if (typeof row[4] === 'number' && typeof row[5] === 'number') {
+    const isPreset = hasSources && row[6] === HISTORY_PRESET;
+    if ((!isPreset || includePresets) && typeof row[4] === 'number' && typeof row[5] === 'number') {
       event.latitude = row[4];
       event.longitude = row[5];
+      if (isPreset) event.coordinateSource = HISTORY_PRESET;
     }
     return event;
   });
