@@ -129,7 +129,13 @@ beforeEach(() => {
   });
   vi.stubGlobal('CacheService', {
     getScriptCache: () => ({
-      get: (key) => cache.get(key)?.value,
+      get: (key) => {
+        const entry = cache.get(key);
+        return entry && (entry.expires === undefined || entry.expires > Date.now()) ? entry.value : null;
+      },
+      putAll: (entries, ttl) => {
+        Object.entries(entries).forEach(([key, value]) => cache.set(key, { value, ttl, expires: Date.now() + ttl * 1000 }));
+      },
       put: (key, value, ttl) => cache.set(key, { value, ttl }),
       remove: (key) => cache.delete(key),
     }),
@@ -1024,5 +1030,236 @@ describe('private history places', () => {
       LockService.getScriptLock = () => ({ tryLock, releaseLock() {} });
       expect(history(session).events[0].resolvedPlace.name).toBe('町');
     }
+  });
+});
+
+describe('owner-only frequent place candidates', () => {
+  const list = 'presence_owner_list_place_candidates';
+  const register = 'presence_owner_register_place_candidate';
+  const dismiss = 'presence_owner_dismiss_place_candidate';
+  const actions = [list, register, dismiss];
+  const registry = 'PRESENCE_HISTORY_REGISTERED_PLACES';
+  const lookups = 'PRESENCE_HISTORY_GSI_LOOKUPS';
+  const dismissed = 'PRESENCE_HISTORY_DISMISSED_CELLS_V1';
+  const stale = { status: 409, code: 'stale_candidate' };
+  const first = '2025-12-30T14:59:00Z';
+  const second = '2025-12-30T15:01:00Z';
+  const third = '2025-12-31T15:01:00Z';
+  const fix = (at, lat = 10.0001, lng = 20.0001) => [at, 'owner', '', 'location', lat, lng, ''];
+  const pair = (lat, lng) => [fix(first, lat, lng), fix(second, lat, lng)];
+  function install(rows) {
+    const sheet = makeSheet([['timestamp', 'person', 'place', 'action', 'latitude', 'longitude', 'coordinate_source'], ...rows]);
+    sheets.set('events', sheet);
+    return sheet;
+  }
+  function session(token = 'owner-candidate-session', email = OWNER, overrides = {}) {
+    props.PRESENCE_HISTORY_REGISTRATION_EMAIL = OWNER;
+    seedSession('owner_sessions', token, { 6: email, ...overrides });
+    return token;
+  }
+  const api = (token, action = list, fields = {}) => post({ action, session_token: token, ...fields });
+  function idFor(token) {
+    const result = api(token);
+    expect(result.ok).toBe(true);
+    return result.candidates[0].id;
+  }
+
+  it('deduplicates per timestamp and cell, counts JST days, and exposes only a cached hint', () => {
+    const sheet = install([
+      ...pair(), fix('2025-12-30T23:59:00Z'), fix('2025-12-31T00:01:00Z'),
+      fix('2025-12-30T15:01:00.000Z', 10.0002, 20.0002),
+      fix('2025-12-31T00:01:00Z', 14, 20), fix('2025-12-31T00:02:00Z', 14, 20),
+    ]);
+    const rowsBefore = JSON.stringify(sheet.rows);
+    props[lookups] = JSON.stringify([['10.000,20.000', ' Test town ']]);
+    const token = session();
+    const result = api(token);
+    expect(result).toEqual({ ok: true, candidates: [{ id: expect.any(String), count: 4, dayCount: 2, optionalTownHint: 'Test town' }] });
+    const [handle] = [...cache.entries()].filter(([key]) => key.startsWith('presence-candidate-v1:'));
+    expect(handle[0]).not.toContain(token);
+    expect(handle[1].ttl).toBe(600);
+    expect(JSON.stringify(result)).not.toMatch(/10\.000|20\.000|2025-12/);
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(JSON.stringify(sheet.rows)).toBe(rowsBefore);
+  });
+
+  it('includes both rolling window endpoints and rejects old, future, malformed, preset and unrelated rows', () => {
+    const cutoff = TIME - 90 * 86400000;
+    const base = [...pair(), fix(new Date(cutoff), 10.0001, 20.0001), fix(new Date(TIME))];
+    const bad = [
+      fix(new Date(cutoff - 1)), fix(new Date(TIME + 1)), fix('bogus'),
+      fix(first, 0, 0), fix(second, 0, 0), fix(first, 91, 20), fix(second, 91, 20),
+      fix(first, '10.0001', 20), fix(second, null, 20), fix(first, Infinity, 20),
+    ];
+    for (const [index, value] of [[1, 'other'], [2, 'named'], [3, 'arrive'], [6, 'preset']]) {
+      bad.push(...[fix(first, 10.0002), fix(second, 10.0002)].map(row => { row[index] = value; return row; }));
+    }
+    install([...base, ...bad]);
+    expect(api(session())).toEqual({ ok: true, candidates: [{ id: expect.any(String), count: 4, dayCount: 4 }] });
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps adjacent cells separate, excludes near known locations, then ranks by days, date and key', () => {
+    props[registry] = JSON.stringify([['existing', [70, 20]]]);
+    props.PRESENCE_HISTORY_PLACE_COORDINATES = JSON.stringify({ home: [75, 20] });
+    const token = session();
+    install([
+      ...pair(70.0005, 20), ...pair(75.0005, 20),
+      fix(first, 30.00049, 20), fix(second, 30.00051, 20),
+      ...pair(41, 20), ...pair(42, 20),
+      fix(second, 50, 20), fix(third, 50, 20),
+      ...[44, 46, 45].flatMap(lat => pair(lat, 20)),
+      ...pair(60, 20), fix(third, 60, 20),
+    ]);
+    const result = api(token);
+    expect(result.candidates.map(x => x.dayCount)).toEqual([3, 2, 2, 2, 2]);
+    const cellKeys = [...cache.entries()].filter(([key]) => key.startsWith('presence-candidate-v1:')).map(([, item]) => item.value);
+    expect(cellKeys).toEqual(['60.000,20.000', '50.000,20.000', '41.000,20.000', '42.000,20.000', '44.000,20.000']);
+  });
+
+  it('rejects missing/old, expired, revoked, other Google, magic-link and API credentials without touching history', () => {
+    const token = session();
+    session('other-candidate-session', 'other@example.com');
+    session('legacy-candidate-session', '');
+    session('expired-candidate-session', OWNER, { 2: new Date(TIME).toISOString() });
+    session('revoked-candidate-session', OWNER, { 3: new Date(TIME).toISOString() });
+    const { share_token } = get({ action: 'issue_share', session_token: token });
+    const historyRead = vi.fn(() => 1);
+    install(pair()).getLastRow = historyRead;
+    for (const action of actions) {
+      for (const [credential, extra] of [
+        [undefined, {}], [undefined, { share_token }], [share_token, {}], [props.API_TOKEN, {}],
+        [undefined, { token: props.API_TOKEN }], ['expired-candidate-session', {}], ['revoked-candidate-session', {}],
+      ]) expect(api(credential, action, extra)).toEqual({ status: 401, code: 'unauthorized' });
+      expect(api('other-candidate-session', action)).toEqual({ status: 403, code: 'unavailable' });
+      expect(api('legacy-candidate-session', action)).toEqual({ status: 403, code: 'reauthenticate' });
+      expect(get({ action, token: props.API_TOKEN, session_token: token })).toEqual({ status: 405, code: 'method_not_allowed' });
+    }
+    expect(historyRead).not.toHaveBeenCalled();
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(props[registry]).toBeUndefined();
+    expect(props[dismissed]).toBeUndefined();
+  });
+
+  it('keeps candidate metadata out of shared history and legacy events', () => {
+    const token = session();
+    const { share_token } = get({ action: 'issue_share', session_token: token });
+    install(pair());
+    const forShare = () => post({ action: 'presence_owner_events', share_token });
+    const forApi = () => get({ token: props.API_TOKEN, events: '1' });
+    const sharedBefore = forShare();
+    const apiBefore = forApi();
+    const id = idFor(token);
+    expect(api(token, dismiss, { id })).toEqual({ ok: true });
+    expect(forShare()).toEqual(sharedBefore);
+    expect(forApi()).toEqual(apiBefore);
+    expect(JSON.stringify(forShare())).not.toContain(id);
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('requires the same live session and returns stale on eviction, expiration or malformed handles', () => {
+    install(pair());
+    const token = session();
+    const other = session('same-owner-other-session');
+    const id = idFor(token);
+    for (const action of [register, dismiss]) {
+      expect(api(other, action, { id, name: 'Test' })).toEqual(stale);
+      expect(api(token, action, { id: '10.000,20.000', name: 'Test' })).toEqual(stale);
+    }
+    for (const key of cache.keys()) if (key.endsWith(id)) cache.delete(key);
+    expect(api(token, dismiss, { id })).toEqual(stale);
+    const fresh = idFor(token);
+    expect(fresh).not.toBe(id);
+    vi.setSystemTime(TIME + 600000);
+    expect(api(token, register, { id: fresh, name: 'Test' })).toEqual(stale);
+  });
+
+  it('rechecks under lock, retains name/limit validation, and stores only the rounded center', () => {
+    const token = session();
+    const sheet = install(pair());
+    const rowsBefore = JSON.stringify(sheet.rows);
+    const secondToken = session('second-writer');
+    const secondId = idFor(secondToken);
+    const id = idFor(token);
+    expect(api(token, register, { id, name: 'a\nb' })).toEqual({ status: 400, code: 'invalid_place' });
+    const releaseLock = vi.fn();
+    LockService.getScriptLock = () => ({ tryLock: () => false, releaseLock });
+    expect(api(token, register, { id, name: 'Test' })).toEqual({ status: 503, code: 'busy' });
+    expect(releaseLock).not.toHaveBeenCalled();
+    LockService.getScriptLock = () => ({ tryLock: () => true, releaseLock });
+    props[registry] = JSON.stringify(Array.from({ length: 40 }, (_, i) => [`Test${i}`, [1, i]]));
+    expect(api(token, register, { id, name: 'Test1' })).toEqual({ status: 409, code: 'duplicate_name' });
+    expect(api(token, register, { id, name: 'Test' })).toEqual({ status: 409, code: 'place_limit' });
+    delete props[registry];
+    expect(api(token, register, { id, name: ' Test ', latitude: 9, longitude: 9 })).toEqual({ ok: true });
+    expect(JSON.parse(props[registry])).toEqual([['Test', [10, 20]]]);
+    expect(api(token, register, { id, name: 'Another' })).toEqual(stale);
+    expect(api(secondToken, register, { id: secondId, name: 'Concurrent writer' })).toEqual(stale);
+    expect(api(token, dismiss, { id })).toEqual(stale);
+    expect(api(token)).toEqual({ ok: true, candidates: [] });
+    expect(JSON.stringify(sheet.rows)).toBe(rowsBefore);
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('revalidates history on mutation and checks both deployment pins before any sheet access', () => {
+    const token = session();
+    const sheet = install(pair());
+    const id = idFor(token);
+    sheet.deleteRow(3);
+    expect(api(token, dismiss, { id })).toEqual(stale);
+    expect(api(token, register, { id, name: 'Test' })).toEqual(stale);
+    SpreadsheetApp.openById.mockClear();
+    for (const pin of ['PRESENCE_OWNER_SCRIPT_ID', 'PRESENCE_OWNER_SPREADSHEET_ID']) {
+      const old = props[pin];
+      props[pin] = 'mismatched';
+      for (const action of actions) expect(api(token, action, { id, name: 'Test' })).toEqual({ status: 503, code: 'unavailable' });
+      props[pin] = old;
+    }
+    expect(SpreadsheetApp.openById).not.toHaveBeenCalled();
+  });
+
+  it('persists a single idempotent dismissal and filters nearby cells, without merging cells on list', () => {
+    const token = session();
+    install([...pair(), ...pair(10.0011, 20), ...pair(10.0021, 20)]);
+    const { candidates } = api(token);
+    expect(candidates).toHaveLength(3);
+    const [{ id }, neighbor, far] = candidates;
+    expect(api(token, dismiss, { id })).toEqual({ ok: true });
+    expect(api(token, dismiss, { id })).toEqual({ ok: true });
+    expect(api(token, dismiss, { id: neighbor.id })).toEqual({ ok: true });
+    expect(api(token, register, { id: neighbor.id, name: 'Test' })).toEqual(stale);
+    expect(JSON.parse(props[dismissed])).toEqual(['10.000,20.000']);
+    cache.clear();
+    const [after] = api(token).candidates;
+    expect(after).toEqual({ id: expect.any(String), count: 2, dayCount: 2 });
+    expect([...cache.values()].map(entry => entry.value)).toEqual(['10.002,20.000']);
+    expect(after.id).not.toBe(far.id);
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('stops at 200 dismissed pairs without dropping existing dismissals', () => {
+    const token = session();
+    install(pair());
+    const id = idFor(token);
+    props[dismissed] = JSON.stringify(Array.from({ length: 200 }, (_, i) => `-80.000,${(i - 100).toFixed(3)}`));
+    const before = props[dismissed];
+    expect(api(token, dismiss, { id })).toEqual({ status: 409, code: 'dismissal_limit' });
+    expect(props[dismissed]).toBe(before);
+    expect(Buffer.byteLength(before)).toBeLessThan(9 * 1024);
+  });
+  it('treats missing history as empty, malformed hints as optional, and corrupt dismissals as unavailable', () => {
+    const token = session();
+    expect(api(token)).toEqual({ ok: true, candidates: [] });
+    expect(sheets.has('events')).toBe(false);
+    install(pair());
+    props[lookups] = 'not-json';
+    expect(api(token)).toEqual({ ok: true, candidates: [{ id: expect.any(String), count: 2, dayCount: 2 }] });
+    for (const broken of ['{}', '["10,20"]', '["0.000,0.000"]', '[null]']) {
+      props[dismissed] = broken;
+      expect(api(token)).toEqual({ status: 503, code: 'unavailable' });
+      expect(api(token, dismiss, { id: '00000000-0000-0000-0000-000000000000' })).toEqual({ status: 503, code: 'unavailable' });
+      expect(props[dismissed]).toBe(broken);
+    }
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 });

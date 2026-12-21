@@ -302,16 +302,15 @@ fails the write, and alarm-gas reconciles with an hourly read.
 
 ### Private place names in Presence history
 
-The history API accepts `resolvePlaces: true`. The new place names and
-`presence_owner_register_place` POST require a freshly verified Google
-session for the exact configured account. If `AVAILABLE_GMAILS` lists
-one account, it is the default. If it lists more than one, set the
-private `PRESENCE_HISTORY_REGISTRATION_EMAIL` property to the owner's
-Google sign-in address (which must also be allowlisted). The private
-owner session sheet records the verified sign-in email; older sessions
-can still read history, but must sign in again for the new feature.
-Magic links keep their existing read-only history access and cannot see
-private registered labels, register places, or trigger GSI lookups.
+The history API accepts `resolvePlaces: true`. Google sessions need
+an exact verified email match to see private place labels or call
+`presence_owner_register_place`. If `AVAILABLE_GMAILS` lists one
+account, it is the default. Otherwise set the private
+`PRESENCE_HISTORY_REGISTRATION_EMAIL` property to the owner's Google
+sign-in address, which must also be allowlisted. Older Google sessions
+without a verified email must sign in again for private place labels.
+Existing active Presence magic links retain access to history labels
+and manual place registration; they cannot use the candidate API below.
 
 Registrations live only in `PRESENCE_HISTORY_REGISTERED_PLACES`
 (maximum 40). Supply `name`, `latitude` and `longitude` in the POST body.
@@ -330,6 +329,50 @@ are sent. Results or attempted misses are stored only in the private
 storage and disclosure. A service error or a full cache leaves the raw
 history available. No location acquisition, event-sheet migration or
 additional OAuth scope is needed for this feature.
+
+### Frequent place candidates (Google owner only)
+
+Send a JSON POST with `action` and the owner's Google `session_token`.
+The actions require the exact verified history registration email and
+pinned owner deployment. Magic links and `API_TOKEN` do not authorize
+them. The response's `status` is a JSON field, not the HTTP status.
+
+| `action` | Additional request fields | Success JSON |
+| --- | --- | --- |
+| `presence_owner_list_place_candidates` | none | `{ "ok": true, "candidates": [{ "id": "…", "count": 5, "dayCount": 3, "optionalTownHint": "…" }] }` |
+| `presence_owner_register_place_candidate` | `id`, `name` | `{ "ok": true }` |
+| `presence_owner_dismiss_place_candidate` | `id` | `{ "ok": true }` |
+
+`count` counts deduplicated records, not visits; `dayCount` counts
+separate JST dates. `optionalTownHint` is omitted unless an existing
+GSI cache entry has a name. These actions do not request any new external
+lookups. Neither the list nor the mutation responses include coordinates,
+cell keys, dates, timestamps, event IDs or map links.
+
+The list uses up to 90 rolling days of existing unlabeled owner iPhone
+location records. It excludes unusable fixes and fixes less than 120 m
+from existing registered places or presets. Points round to 0.001° cells.
+A timestamp counts at most once per cell, and at least two distinct JST
+dates are required. At most five cells are returned, ranked by number of
+JST dates, then most recent JST date, then canonical cell key. Adjacent
+cells are not merged.
+
+An `id` is opaque, specific to the session that listed it, and cached for
+up to 10 minutes. Registration rechecks eligibility under the existing
+script lock, then uses the normal name rules and 40-place limit. It saves
+only the rounded center, with no history edits. Dismissal rechecks under
+the same lock and stores at most 200 rounded cells in the private
+`PRESENCE_HISTORY_DISMISSED_CELLS_V1` property; the same cell and cells
+under 120 m from it are excluded from future lists. Retrying a dismissal
+with a still-valid ID is safe.
+
+Error JSON is `{ "status": number, "code": string }`. A `stale_candidate`
+(409) means refresh the list. Missing or invalid sessions return
+`unauthorized` (401), older sessions without verified email return
+`reauthenticate` (403), and other signed-in accounts get `unavailable`
+(403). Other responses: `invalid_place` (400), `method_not_allowed`
+(405 for GET), `duplicate_name`, `place_limit` or `dismissal_limit` (409),
+and `busy` or `unavailable` (503).
 
 ### Presence の認証方法と権限
 
