@@ -133,11 +133,19 @@ export function doPost(e) {
     return createJsonResponse(handleTripLocation(body));
   }
   if (body.action === 'presence_owner_events') {
-    // Both sessions can read history. This does not change any other action.
-    if (!validateOwnerToken_(body.session_token) && !validateShareToken_(body.share_token)) {
+    const owner = validateOwnerToken_(body.session_token);
+    if (!owner && !validateShareToken_(body.share_token)) {
       return createJsonResponse({ status: 401, error: 'unauthorized' });
     }
-    return createJsonResponse(readOwnerEvents_());
+    const placesAccess = owner && body.resolvePlaces === true ? historyPlacesAccess_(owner) : '';
+    return createJsonResponse(readOwnerEvents_(placesAccess));
+  }
+  if (body.action === 'presence_owner_register_place') {
+    const owner = validateOwnerToken_(body.session_token);
+    if (!owner || historyPlacesAccess_(owner) !== 'allowed') {
+      return createJsonResponse({ status: 403, code: 'unavailable' });
+    }
+    return createJsonResponse(registerHistoryPlace_(body));
   }
   if (body && PRESENCE_OWNER_ACTIONS.includes(body.action)) {
     return createJsonResponse(handlePresenceOwnerAction_(body));
@@ -500,7 +508,7 @@ export function readEvents(person, since) {
 }
 
 // Do not initialize, migrate or prune the events sheet when viewing history.
-function readOwnerEvents_() {
+function readOwnerEvents_(placesAccess) {
   const props = PropertiesService.getScriptProperties();
   const id = props.getProperty('SPREADSHEET_ID');
   if (ScriptApp.getScriptId() !== props.getProperty('PRESENCE_OWNER_SCRIPT_ID') ||
@@ -508,9 +516,12 @@ function readOwnerEvents_() {
     return { status: 503, error: 'owner events unavailable' };
   }
   const sheet = SpreadsheetApp.openById(id).getSheetByName(SHEET_NAME);
-  if (!sheet) return { events: [] };
+  const response = { events: [] };
+  if (placesAccess) response.placesAccess = placesAccess;
+  if (!sheet) return response;
   const alias = (props.getProperty('PRESENCE_HISTORY_OWNER_NAME') || '').trim();
   const places = readHistoryPlaceCoordinates_(props);
+  const ownerIphoneEvents = new Set();
   const events = readRows(sheet, true).filter((row) => row.timestamp).map((row) => {
     const isOwner = row.person === 'owner';
     const isIphoneLocation = isOwner && row.action === 'location' && !row.place;
@@ -519,6 +530,7 @@ function readOwnerEvents_() {
       person: isOwner && alias ? alias : row.person,
       place: isIphoneLocation ? 'iphone' : row.place
     };
+    if (isIphoneLocation) ownerIphoneEvents.add(event);
     const center = places.get(row.place);
     if (center && ACTIONS.includes(row.action) && row.latitude === undefined && row.longitude === undefined) {
       [event.latitude, event.longitude] = center;
@@ -527,7 +539,9 @@ function readOwnerEvents_() {
     return event;
   });
   events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-  return { events: events };
+  if (placesAccess === 'allowed') resolveHistoryPlaces_(events, props, places, ownerIphoneEvents);
+  response.events = events;
+  return response;
 }
 
 // Private deployment config, used only in the history response.
@@ -549,6 +563,177 @@ function readHistoryPlaceCoordinates_(props) {
     }
   }
   return places;
+}
+
+function historyPlacesAccess_(session) {
+  const props = PropertiesService.getScriptProperties();
+  const configured = (props.getProperty('PRESENCE_HISTORY_REGISTRATION_EMAIL') || '').trim().toLowerCase();
+  const allowed = getAllowedEmails_();
+  const owner = configured || (allowed.length === 1 ? allowed[0] : '');
+  if (!owner || !allowed.includes(owner)) return '';
+  if (!session.email) return 'reauthenticate';
+  return session.email === owner ? 'allowed' : '';
+}
+
+const REGISTERED_PLACES = 'PRESENCE_HISTORY_REGISTERED_PLACES';
+const GSI_LOOKUPS = 'PRESENCE_HISTORY_GSI_LOOKUPS';
+const GSI_URL = 'https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress';
+const MAX_PLACES = 40;
+const MAX_LOOKUPS = 60;
+
+function validPoint_(lat, lng) {
+  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+}
+
+function historyProperty_(props, key) {
+  return new Map(JSON.parse(props.getProperty(key) || '[]'));
+}
+
+function saveHistoryProperty_(props, key, entries) {
+  props.setProperty(key, JSON.stringify([...entries]));
+}
+
+function registerHistoryPlace_({ name, latitude, longitude }) {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('SPREADSHEET_ID');
+  if (!id || ScriptApp.getScriptId() !== props.getProperty('PRESENCE_OWNER_SCRIPT_ID') ||
+      id !== props.getProperty('PRESENCE_OWNER_SPREADSHEET_ID')) {
+    return { status: 503, code: 'unavailable' };
+  }
+  const label = typeof name === 'string' ? name.trim() : '';
+  if (!label || label.length > 40 || /[\x00-\x1f\x7f]/.test(label) || !validPoint_(latitude, longitude)) {
+    return { status: 400, code: 'invalid_place' };
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return { status: 503, code: 'busy' };
+  let result;
+  try {
+    result = addHistoryPlace_(props, label, latitude, longitude);
+  } catch {
+    result = { status: 503, code: 'unavailable' };
+  } finally {
+    lock.releaseLock();
+  }
+  return result;
+}
+
+function addHistoryPlace_(props, label, latitude, longitude) {
+  const entries = historyProperty_(props, REGISTERED_PLACES);
+  if (entries.has(label)) {
+    const [lat, lng] = entries.get(label);
+    return lat === latitude && lng === longitude
+      ? { ok: true }
+      : { status: 409, code: 'duplicate_name' };
+  }
+  if (entries.size >= MAX_PLACES) return { status: 409, code: 'place_limit' };
+  entries.set(label, [latitude, longitude]);
+  saveHistoryProperty_(props, REGISTERED_PLACES, entries);
+  return { ok: true };
+}
+
+// Haversine comparison for a fixed 120 m radius. Direct matches are local.
+function nearestHistoryPlace_(event, places) {
+  const rad = Math.PI / 180;
+  let nearest;
+  let limit = Math.sin(120 / (2 * 6371000)) ** 2;
+  for (const [name, [lat, lng]] of places) {
+    const distance = Math.sin((event.latitude - lat) * rad / 2) ** 2 +
+      Math.cos(lat * rad) * Math.cos(event.latitude * rad) *
+      Math.sin((event.longitude - lng) * rad / 2) ** 2;
+    if (distance < limit) {
+      nearest = name;
+      limit = distance;
+    }
+  }
+  return nearest;
+}
+
+function gsiTown_(key) {
+  const [lat, lon] = key.split(',');
+  try {
+    const response = UrlFetchApp.fetch(`${GSI_URL}?lat=${lat}&lon=${lon}`, {
+      muteHttpExceptions: true,
+      followRedirects: false,
+    });
+    if (response.getResponseCode() !== 200) return '';
+    const result = JSON.parse(response.getContentText())?.results;
+    const town = result?.lv01Nm;
+    return typeof town === 'string' ? town.trim().slice(0, 40) : '';
+  } catch {
+    return '';
+  }
+}
+
+function resolveHistoryPlaces_(events, props, presets, ownerIphoneEvents) {
+  try {
+    const places = historyProperty_(props, REGISTERED_PLACES);
+    const lookups = historyProperty_(props, GSI_LOOKUPS);
+    const clusters = new Map();
+    for (const event of events) {
+      if (!validPoint_(event.latitude, event.longitude)) continue;
+      const registered = nearestHistoryPlace_(event, places);
+      if (registered) {
+        event.resolvedPlace = { name: registered, source: 'registered' };
+        continue;
+      }
+      // Only the owner's unlabeled iPhone fixes qualify for external lookup.
+      if (!ownerIphoneEvents.has(event) || !Number.isFinite(Date.parse(event.timestamp))) continue;
+      const preset = nearestHistoryPlace_(event, presets);
+      if (preset) {
+        event.resolvedPlace = { name: preset, source: 'preset' };
+        continue;
+      }
+      // A rounded cell centre is not a raw row coordinate. Require distinct
+      // JST dates so repeated samples on a single visit are not sent.
+      const key = `${(Math.round(event.latitude * 1000) / 1000).toFixed(3)},${(Math.round(event.longitude * 1000) / 1000).toFixed(3)}`;
+      const day = new Date(Date.parse(event.timestamp) + 9 * 3600000).toISOString().slice(0, 10);
+      if (!clusters.has(key)) clusters.set(key, { days: new Set(), events: [] });
+      const cluster = clusters.get(key);
+      cluster.days.add(day);
+      cluster.events.push(event);
+    }
+    let attempted = false;
+    for (const [key, cluster] of clusters) {
+      if (cluster.days.size < 2) continue;
+      if (!attempted && !lookups.has(key) && lookups.size < MAX_LOOKUPS) {
+        attempted = true;
+        lookups.set(key, resolveGsiOnce_(props, key));
+      }
+      const name = lookups.get(key);
+      if (name) cluster.events.forEach(event => { event.resolvedPlace = { name, source: 'gsi' }; });
+    }
+  } catch {
+    // Malformed or unavailable private configuration must not break history.
+  }
+}
+
+function resolveGsiOnce_(props, key) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return '';
+  try {
+    const lookups = historyProperty_(props, GSI_LOOKUPS);
+    if (lookups.has(key)) return lookups.get(key);
+    if (lookups.size >= MAX_LOOKUPS) return '';
+    // Persist an attempt before making the request; failures never retrigger
+    // disclosure on a later history read. Do not hold a lock over the network.
+    lookups.set(key, '');
+    saveHistoryProperty_(props, GSI_LOOKUPS, lookups);
+  } finally {
+    lock.releaseLock();
+  }
+  const town = gsiTown_(key);
+  if (town && lock.tryLock(1000)) {
+    try {
+      const lookups = historyProperty_(props, GSI_LOOKUPS);
+      if (lookups.has(key)) {
+        lookups.set(key, town);
+        saveHistoryProperty_(props, GSI_LOOKUPS, lookups);
+      }
+    } finally {
+      lock.releaseLock();
+    }
+  }
+  return town;
 }
 
 // Editor-only operations: never route these through doGet/doPost. Logs
@@ -863,7 +1048,7 @@ function revokeActiveSessions_(sheetName, nowIso) {
   });
 }
 
-function issueSession_(sheetName, tokenKey, revokePrevious) {
+function issueSession_(sheetName, tokenKey, revokePrevious, email) {
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresIso = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000).toISOString();
@@ -875,7 +1060,13 @@ function issueSession_(sheetName, tokenKey, revokePrevious) {
     throw new Error('not set up: SPREADSHEET_ID is missing');
   }
   const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
-  sheet.appendRow([hashSessionToken_(token), nowIso, expiresIso, '', 0, '']);
+  const row = [hashSessionToken_(token), nowIso, expiresIso, '', 0, ''];
+  if (email) {
+    const emailHeader = sheet.getRange(1, 7);
+    if (!emailHeader.getValue()) emailHeader.setValue('verified_email');
+    row.push(email);
+  }
+  sheet.appendRow(row);
   const result = { expires_at: expiresIso, ttl_seconds: SESSION_TTL_SECONDS };
   result[tokenKey] = token;
   return result;
@@ -902,7 +1093,7 @@ function validateSessionToken_(sheetName, token) {
     }
     rows.sheet.getRange(index + 1, 5).setValue(Number(row[4] || 0) + 1);
     rows.sheet.getRange(index + 1, 6).setValue(nowIso);
-    return { expires_at: expiresAt };
+    return { expires_at: expiresAt, email: row[6] };
   }
   return null;
 }
@@ -992,8 +1183,8 @@ function verifyGoogleIdTokenOrThrow_(idToken) {
 
 function exchangeSession_(idToken) {
   try {
-    verifyGoogleIdTokenOrThrow_(idToken);
-    return issueSession_(OWNER_SHEET_NAME, 'session_token', false);
+    const { email } = verifyGoogleIdTokenOrThrow_(idToken);
+    return issueSession_(OWNER_SHEET_NAME, 'session_token', false, email);
   } catch (error) {
     const message = error.message || 'unauthorized';
     return { status: message === 'forbidden email' ? 403 : 401, error: message };

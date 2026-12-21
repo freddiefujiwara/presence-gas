@@ -299,3 +299,34 @@ fails the write, and alarm-gas reconciles with an hourly read.
    `GOOGLE_OAUTH_CLIENT_ID` and the `PRESENCE_OWNER_*` /
    `GMAIL_GAS_*` properties listed above in each project (staging
    gets its own `PRESENCE_OWNER_SCRIPT_ID`).
+
+### Private place names in Presence history
+
+The history API accepts `resolvePlaces: true`. The new place names and
+`presence_owner_register_place` POST require a freshly verified Google
+session for the exact configured account. If `AVAILABLE_GMAILS` lists
+one account, it is the default. If it lists more than one, set the
+private `PRESENCE_HISTORY_REGISTRATION_EMAIL` property to the owner's
+Google sign-in address (which must also be allowlisted). The private
+owner session sheet records the verified sign-in email; older sessions
+can still read history, but must sign in again for the new feature.
+Magic links keep their existing read-only history access and cannot see
+private registered labels, register places, or trigger GSI lookups.
+
+Registrations live only in `PRESENCE_HISTORY_REGISTERED_PLACES`
+(maximum 40). Supply `name`, `latitude` and `longitude` in the POST body.
+Re-submitting the same name and coordinates is safe; another point with
+the same name is rejected. Nearby points match the nearest registration
+within 120 m; existing home/work/school reference points are checked
+next for the owner's otherwise unlabeled iPhone fixes.
+
+For the owner's remaining unlabeled iPhone fixes only, points rounding
+to the same 0.001° cell on two different JST dates may get a town label.
+Only one new cell centre per owner history request is sent to the
+[Geospatial Information Authority of Japan](https://maps.gsi.go.jp/)
+reverse geocoder. No individual raw fixes, account data or timestamps
+are sent. Results or attempted misses are stored only in the private
+`PRESENCE_HISTORY_GSI_LOOKUPS` property, capped at 60 cells to bound
+storage and disclosure. A service error or a full cache leaves the raw
+history available. No location acquisition, event-sheet migration or
+additional OAuth scope is needed for this feature.
