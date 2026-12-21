@@ -14,7 +14,12 @@ function makeSheet(rows = []) {
     deleteRow: (row) => rows.splice(row - 1, 1),
     getRange: (row, col, numRows) => (numRows === undefined
       ? { getValue: () => rows[row - 1][col - 1] }
-      : { getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice()) }),
+      : {
+          getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice()),
+          setValues: (values) => values.forEach((v, i) => {
+            v.forEach((cell, j) => { rows[row - 1 + i][col - 1 + j] = cell; });
+          }),
+        }),
   };
 }
 
@@ -61,7 +66,7 @@ describe('setup and sheet bootstrap', () => {
     Code.setup();
     expect(global.SpreadsheetApp.create).toHaveBeenCalledWith('presence-events');
     expect(sheet.setName).toHaveBeenCalledWith('events');
-    expect(sheet.rows).toEqual([['timestamp', 'person', 'place', 'action']]);
+    expect(sheet.rows).toEqual([['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']]);
     expect(props.SPREADSHEET_ID).toBe('created-dummy-sheet');
     expect(props.API_TOKEN).toBe('dummy-uuid-dummy-uuid-');
     expect(global.Logger.log).toHaveBeenCalledTimes(2);
@@ -76,7 +81,7 @@ describe('setup and sheet bootstrap', () => {
     book.getSheetByName.mockReturnValue(null);
     const result = Code.readPresence('alice');
     expect(book.insertSheet).toHaveBeenCalledWith('events');
-    expect(sheet.rows).toEqual([['timestamp', 'person', 'place', 'action']]);
+    expect(sheet.rows).toEqual([['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']]);
     expect(result.present).toBe(false);
   });
 
@@ -101,7 +106,7 @@ describe('remaining request branches', () => {
 
   it('reads presence via POST without an action', () => {
     sheet.rows.push(
-      ['timestamp', 'person', 'place', 'action'],
+      ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'],
       [new Date('2026-01-01T00:00:00Z'), 'alice', 'home', 'arrive'],
     );
     const res = JSON.parse(Code.doPost({
@@ -135,7 +140,7 @@ describe('remaining request branches', () => {
   it('prunes invalid and Date-typed old rows, then stops at a fresh row', () => {
     const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000);
     sheet.rows.push(
-      ['timestamp', 'person', 'place', 'action'],
+      ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'],
       ['not-a-date', 'alice', 'home', 'arrive'],
       [old, 'alice', 'home', 'leave'],
     );

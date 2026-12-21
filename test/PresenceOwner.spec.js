@@ -19,18 +19,27 @@ let sheet;
 let book;
 let nextUuid;
 
-function makeOwnerSheet({ rows = [], columns = 3 } = {}) {
+function makeOwnerSheet({ rows = [], columns = 6 } = {}) {
   return {
     rows,
     getLastRow: () => rows.length,
     getLastColumn: () => columns,
     getRange: (row, col, numRows, numCols) => ({
-      getValues: () => [rows[row - 1].slice(col - 1, col - 1 + numCols)],
-      setValues: (values) => { rows[row - 1] = values[0].slice(); },
+      getValue: () => rows[row - 1]?.[col - 1],
+      getValues: () => rows
+        .slice(row - 1, row - 1 + (numRows ?? 1))
+        .map((r) => r.slice(col - 1, col - 1 + (numCols ?? r.length))),
+      setValues: (values) => values.forEach((v, i) => {
+        v.forEach((cell, j) => { rows[row - 1 + i][col - 1 + j] = cell; });
+      }),
     }),
     appendRow: (row) => rows.push(row),
+    deleteRow: (row) => rows.splice(row - 1, 1),
   };
 }
+
+const EVENTS_HEADER = ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'];
+const LEGACY_HEADER = ['取得時刻 (UTC)', '緯度（概略）', '経度（概略）'];
 
 const post = (action, token, fields = {}) => JSON.parse(
   Code.doPost({ postData: { contents: JSON.stringify({ action, token, ...fields }) } }).text,
@@ -66,9 +75,20 @@ beforeEach(() => {
   mailError = null;
   mailResponse = { ok: true, sent: true };
   sheet = makeOwnerSheet();
+  const sheets = new Map([['events', sheet]]);
   book = {
-    getSheetByName: vi.fn(() => sheet),
-    insertSheet: vi.fn(() => sheet),
+    sheets,
+    getSheetByName: vi.fn((name) => sheets.get(name) ?? null),
+    insertSheet: vi.fn((name) => {
+      const created = makeOwnerSheet();
+      sheets.set(name, created);
+      return created;
+    }),
+    deleteSheet: vi.fn((target) => {
+      for (const [name, value] of sheets) {
+        if (value === target) sheets.delete(name);
+      }
+    }),
   };
   nextUuid = 0;
 
@@ -681,8 +701,8 @@ describe('presenceOwnerResult_', () => {
       code: 'received', latitude: '1.235', longitude: '-2.346', capturedAt,
     });
     expect(sheet.rows).toEqual([
-      ['取得時刻 (UTC)', '緯度（概略）', '経度（概略）'],
-      [capturedAt, 1.235, -2.346],
+      EVENTS_HEADER,
+      [capturedAt, 'owner', '', 'location', 1.235, -2.346],
     ]);
     expect(global.SpreadsheetApp.flush).toHaveBeenCalled();
     expect(cache.has(`presence-owner-request:${id}`)).toBe(false);
@@ -783,36 +803,68 @@ describe('presenceOwnerSave_', () => {
     expect(sheet.rows).toEqual([]);
   });
 
-  it('creates the tab and header when missing', () => {
-    book.getSheetByName.mockReturnValue(null);
+  it('creates the events tab and header when missing', () => {
+    book.sheets.delete('events');
     expect(save()).toBe(true);
-    expect(book.insertSheet).toHaveBeenCalledWith('owner_location_once');
-    expect(sheet.rows).toEqual([
-      ['取得時刻 (UTC)', '緯度（概略）', '経度（概略）'],
-      ['2026-01-01T00:00:00.000Z', 1.235, -2.346],
+    expect(book.insertSheet).toHaveBeenCalledWith('events');
+    expect(book.sheets.get('events').rows).toEqual([
+      EVENTS_HEADER,
+      ['2026-01-01T00:00:00.000Z', 'owner', '', 'location', 1.235, -2.346],
     ]);
   });
 
-  it('appends under an existing matching header', () => {
-    sheet = makeOwnerSheet({
-      rows: [['取得時刻 (UTC)', '緯度（概略）', '経度（概略）']],
-    });
-    book.getSheetByName.mockReturnValue(sheet);
+  it('appends to events and extends a four-column header', () => {
+    sheet.rows.push(['timestamp', 'person', 'place', 'action']);
     expect(save()).toBe(true);
+    expect(sheet.rows).toEqual([
+      EVENTS_HEADER,
+      ['2026-01-01T00:00:00.000Z', 'owner', '', 'location', 1.235, -2.346],
+    ]);
+  });
+
+  it('migrates the legacy owner_location_once tab into events', () => {
+    sheet.rows.push(EVENTS_HEADER.slice());
+    const legacy = makeOwnerSheet({
+      rows: [
+        LEGACY_HEADER.slice(),
+        ['2025-12-31T00:00:00.000Z', 3.456, 4.567],
+        [new Date('2025-12-31T01:00:00.000Z'), 5.678, 6.789],
+      ],
+      columns: 3,
+    });
+    book.sheets.set('owner_location_once', legacy);
+    expect(save()).toBe(true);
+    expect(book.sheets.has('owner_location_once')).toBe(false);
+    expect(sheet.rows).toEqual([
+      EVENTS_HEADER,
+      ['2025-12-31T00:00:00.000Z', 'owner', '', 'location', 3.456, 4.567],
+      ['2025-12-31T01:00:00.000Z', 'owner', '', 'location', 5.678, 6.789],
+      ['2026-01-01T00:00:00.000Z', 'owner', '', 'location', 1.235, -2.346],
+    ]);
+  });
+
+  it('deletes an empty legacy tab without adding rows', () => {
+    sheet.rows.push(EVENTS_HEADER.slice());
+    book.sheets.set('owner_location_once', makeOwnerSheet({ columns: 3 }));
+    expect(save()).toBe(true);
+    expect(book.sheets.has('owner_location_once')).toBe(false);
     expect(sheet.rows.length).toBe(2);
   });
 
-  it('refuses a sheet with the wrong shape or header', () => {
-    sheet = makeOwnerSheet({ rows: [['a', 'b', 'c']] });
-    book.getSheetByName.mockReturnValue(sheet);
+  it('refuses a legacy tab with the wrong shape or header', () => {
+    sheet.rows.push(EVENTS_HEADER.slice());
+    book.sheets.set('owner_location_once', makeOwnerSheet({
+      rows: [['a', 'b', 'c']],
+      columns: 3,
+    }));
     expect(save()).toBe(false);
+    expect(book.sheets.has('owner_location_once')).toBe(true);
 
-    sheet = makeOwnerSheet({
-      rows: [['取得時刻 (UTC)', '緯度（概略）', '経度（概略）', 'extra']],
+    book.sheets.set('owner_location_once', makeOwnerSheet({
+      rows: [[...LEGACY_HEADER, 'extra']],
       columns: 4,
-    });
-    book.getSheetByName.mockReturnValue(sheet);
+    }));
     expect(save()).toBe(false);
-    expect(sheet.rows.length).toBe(1);
+    expect(sheet.rows).toEqual([EVENTS_HEADER]);
   });
 });

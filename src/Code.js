@@ -79,7 +79,10 @@
  */
 
 const SHEET_NAME = 'events';
-const HEADER = ['timestamp', 'person', 'place', 'action'];
+// latitude/longitude are filled only on owner coarse-location rows
+// (action 'location', person 'owner', place empty), which used to
+// live in a separate owner_location_once sheet.
+const HEADER = ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'];
 const RETENTION_DAYS = 90;
 const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const ACTIONS = ['arrive', 'leave'];
@@ -445,7 +448,7 @@ export function readPresence(person) {
 
   const persons = {};
   rows.forEach((row) => {
-    if (!persons[row.person]) {
+    if (ACTIONS.includes(row.action) && !persons[row.person]) {
       persons[row.person] = currentFor(rows, row.person);
     }
   });
@@ -508,7 +511,7 @@ function parseSince(value) {
  */
 function latestRowIndexFor(rows, person) {
   for (let i = rows.length - 1; i >= 0; i--) {
-    if (rows[i].person === person) {
+    if (rows[i].person === person && ACTIONS.includes(rows[i].action)) {
       return i;
     }
   }
@@ -533,7 +536,7 @@ function previousRowFor(rows, person, place, beforeIndex) {
  */
 function latestRowFor(rows, person) {
   for (let i = rows.length - 1; i >= 0; i--) {
-    if (rows[i].person === person) {
+    if (rows[i].person === person && ACTIONS.includes(rows[i].action)) {
       return rows[i];
     }
   }
@@ -579,6 +582,10 @@ function getEventsSheet() {
   }
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(HEADER);
+  } else if (!sheet.getRange(1, 5).getValue() && !sheet.getRange(1, 6).getValue()) {
+    // A sheet created before owner locations moved into events has
+    // only the first four headers; add the coordinate columns.
+    sheet.getRange(1, 5, 1, 2).setValues([['latitude', 'longitude']]);
   }
   return sheet;
 }
@@ -588,13 +595,20 @@ function readRows(sheet) {
   if (lastRow <= 1) {
     return [];
   }
-  const values = sheet.getRange(2, 1, lastRow - 1, 4).getValues();
-  return values.map((row) => ({
-    timestamp: row[0] instanceof Date ? row[0].toISOString() : String(row[0]),
-    person: String(row[1]),
-    place: String(row[2]),
-    action: String(row[3])
-  }));
+  const values = sheet.getRange(2, 1, lastRow - 1, 6).getValues();
+  return values.map((row) => {
+    const event = {
+      timestamp: row[0] instanceof Date ? row[0].toISOString() : String(row[0]),
+      person: String(row[1]),
+      place: String(row[2]),
+      action: String(row[3])
+    };
+    if (typeof row[4] === 'number' && typeof row[5] === 'number') {
+      event.latitude = row[4];
+      event.longitude = row[5];
+    }
+    return event;
+  });
 }
 
 function pruneOldRows(sheet) {
@@ -878,7 +892,7 @@ function exchangeSession_(idToken) {
 //   so the iPhone trip_start shortcut (15 minutes) remains a
 //   fallback way to open it, and either side can close it.
 // - PRESENCE_OWNER_SPREADSHEET_ID pins the spreadsheet a received
-//   coarse location may be appended to (owner_location_once sheet);
+//   coarse location may be appended to (the events sheet, action 'location');
 //   it must equal SPREADSHEET_ID.
 // - The wake mail is not sent from this project: it goes through
 //   gmail-gas's existing bridge_send action, so this project needs
@@ -1157,17 +1171,38 @@ export function presenceOwnerSave_(props, capturedAt, latitude, longitude) {
   if (!lock.tryLock(5000)) return false;
   try {
     const book = SpreadsheetApp.openById(id);
-    const tabName = 'owner_location_once';
-    const sheet = book.getSheetByName(tabName) || book.insertSheet(tabName);
-    const header = ['取得時刻 (UTC)', '緯度（概略）', '経度（概略）'];
-    const n = sheet.getLastRow();
-    if (!n) sheet.getRange(1, 1, 1, 3).setValues([header]);
-    else if (sheet.getLastColumn() !== 3 ||
-        sheet.getRange(1, 1, 1, 3).getValues()[0].some((v, i) => v !== header[i])) return false;
-    sheet.appendRow([capturedAt, latitude, longitude]);
+    const sheet = getEventsSheet();
+    if (!migrateOwnerLocationSheet_(book, sheet)) return false;
+    sheet.appendRow([capturedAt, 'owner', '', 'location', latitude, longitude]);
+    pruneOldRows(sheet);
     SpreadsheetApp.flush();
     return true;
   } finally {
     lock.releaseLock();
   }
+}
+
+// Owner coarse locations used to live in their own
+// owner_location_once sheet. Move any rows still there into events
+// (same timestamp and coordinates, action 'location') and delete
+// the old tab, so events is the one place they are recorded. A
+// legacy tab with an unexpected shape fails closed instead of
+// dropping rows.
+function migrateOwnerLocationSheet_(book, eventsSheet) {
+  const legacy = book.getSheetByName('owner_location_once');
+  if (!legacy) return true;
+  const header = ['取得時刻 (UTC)', '緯度（概略）', '経度（概略）'];
+  const n = legacy.getLastRow();
+  if (n && (legacy.getLastColumn() !== 3 ||
+      legacy.getRange(1, 1, 1, 3).getValues()[0].some((v, i) => v !== header[i]))) {
+    return false;
+  }
+  if (n > 1) {
+    legacy.getRange(2, 1, n - 1, 3).getValues().forEach((row) => {
+      const capturedAt = row[0] instanceof Date ? row[0].toISOString() : String(row[0]);
+      eventsSheet.appendRow([capturedAt, 'owner', '', 'location', row[1], row[2]]);
+    });
+  }
+  book.deleteSheet(legacy);
+  return true;
 }

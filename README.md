@@ -145,8 +145,9 @@ properties are set in the project (values are never committed here):
   unavailable.
 - `PRESENCE_OWNER_ENABLED` — must be `1`.
 - `PRESENCE_OWNER_SPREADSHEET_ID` — pins the spreadsheet a received
-  coarse location is appended to (`owner_location_once` sheet); it
-  must equal `SPREADSHEET_ID`.
+  coarse location is appended to (the `events` sheet, as an
+  `action: 'location'` row with `latitude`/`longitude` columns);
+  it must equal `SPREADSHEET_ID`.
 - `GMAIL_GAS_URL` — the gmail-gas `/exec` URL the wake mail is sent
   through (its existing `bridge_send` action; no new gmail-gas
   endpoint is added for this).
@@ -168,7 +169,9 @@ project needs no mail scope; gmail-gas must have `BRIDGE_MODE=live`
 for the send to be accepted. The frontend polls
 `presence_owner_result`, which consumes the one coarse result,
 appends one row (capture time, coarse latitude/longitude) to
-`owner_location_once`, and returns it for brief display. A mail
+`events`, and returns it for brief display. Rows left in the old
+`owner_location_once` sheet are moved into `events` on the next
+save and that tab is deleted. A mail
 failure — including a gmail-gas response that does not confirm the
 send — is reported as `send_unknown` and never retried
 automatically. The manifest therefore declares no `userinfo.email`
