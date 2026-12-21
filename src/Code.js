@@ -133,7 +133,8 @@ export function doPost(e) {
     return createJsonResponse(handleTripLocation(body));
   }
   if (body.action === 'presence_owner_events') {
-    if (!validateOwnerToken_(body.session_token)) {
+    // Both sessions can read history. This does not change any other action.
+    if (!validateOwnerToken_(body.session_token) && !validateShareToken_(body.share_token)) {
       return createJsonResponse({ status: 401, error: 'unauthorized' });
     }
     return createJsonResponse(readOwnerEvents_());
@@ -529,7 +530,7 @@ function readOwnerEvents_() {
   return { events: events };
 }
 
-// Private deployment config, used only in the owner history response.
+// Private deployment config, used only in the history response.
 function readHistoryPlaceCoordinates_(props) {
   const places = new Map();
   let config;
