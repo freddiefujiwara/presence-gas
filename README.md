@@ -130,9 +130,12 @@ properties are set in the project (values are never committed here):
   (same property name and scheme as health-gas).
 - `GOOGLE_OAUTH_CLIENT_ID` — OAuth client ID used to verify Google
   ID tokens via tokeninfo (same property name as health-gas).
-- `PRESENCE_OWNER_EMAIL` — the wake-mail sender (From): the owner
-  account gmail-gas sends as. It is passed to gmail-gas, which
-  rejects a sender that is not its own account.
+- `PRESENCE_OWNER_EMAIL` — the wake-mail sender (From) shown in
+  the approved draft: the owner account gmail-gas sends as. It
+  is not passed to gmail-gas: anonymous execution gives gmail-gas
+  no account email to validate a sender against, so passing it
+  makes `bridge_send` reject the mail. The actual sender is the
+  gmail-gas deploying account by construction.
 - `PRESENCE_OWNER_RECIPIENT` — where each wake mail is sent (To).
   It must differ from `PRESENCE_OWNER_EMAIL`; an equal recipient
   fails closed instead of mailing the sending account.
