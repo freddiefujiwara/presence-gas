@@ -486,6 +486,7 @@ describe('presence_owner_* POST actions', () => {
     for (const action of [
       'presence_reception_status',
       'presence_reception_open',
+      'presence_reception_ensure',
       'presence_reception_close',
     ]) {
       expect(post({ action, durationMinutes: 15 })).toEqual(unauthorized);
@@ -560,6 +561,8 @@ describe('presence_owner_* POST actions', () => {
       expiresAt: new Date(TIME + 10 * 60 * 1000).toISOString(),
       remainingSec: 600,
     });
+    expect(post({ action: 'presence_reception_ensure', share_token, durationMinutes: 120 }).remainingSec)
+      .toBe(600);
     expect(post({
       action: 'presence_reception_open',
       share_token,
