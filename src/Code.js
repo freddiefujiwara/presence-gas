@@ -63,7 +63,7 @@
  * Google ID token for a 30-day owner session
  * (GET ?action=exchange_session&id_token=...), can issue or revoke a
  * one-month magic-link share token (GET ?action=issue_share /
- * revoke_share for Google sessions, or POST JSON for either credential), revoke its own session
+ * revoke_share for Google sessions only, via GET or POST), revoke its own session
  * (GET ?action=revoke_session), and call the location reception and
  * per-request location flow with POST JSON actions
  * presence_reception_status / presence_reception_open /
@@ -1045,13 +1045,10 @@ function revokeActiveSessions_(sheetName, nowIso) {
   });
 }
 
-function issueSession_(sheetName, tokenKey, revokePrevious, email, expiryLimit) {
+function issueSession_(sheetName, tokenKey, revokePrevious, email) {
   const now = new Date();
   const nowIso = now.toISOString();
-  const normalExpiry = now.getTime() + SESSION_TTL_SECONDS * 1000;
-  const expiry = expiryLimit ? Math.min(Date.parse(expiryLimit), normalExpiry) : normalExpiry;
-  if (!Number.isFinite(expiry) || expiry <= now.getTime()) return { status: 401, error: 'unauthorized' };
-  const expiresIso = new Date(expiry).toISOString();
+  const expiresIso = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000).toISOString();
   if (revokePrevious) {
     revokeActiveSessions_(sheetName, nowIso);
   }
@@ -1067,7 +1064,7 @@ function issueSession_(sheetName, tokenKey, revokePrevious, email, expiryLimit) 
     row.push(email);
   }
   sheet.appendRow(row);
-  const result = { expires_at: expiresIso, ttl_seconds: Math.floor((expiry - now.getTime()) / 1000) };
+  const result = { expires_at: expiresIso, ttl_seconds: SESSION_TTL_SECONDS };
   result[tokenKey] = token;
   return result;
 }
@@ -1106,22 +1103,18 @@ function validateShareToken_(token) {
   return validateSessionToken_(SHARE_SHEET_NAME, token);
 }
 
-function issueShareSession_(expiryLimit) {
-  return issueSession_(SHARE_SHEET_NAME, 'share_token', true, undefined, expiryLimit);
+function issueShareSession_() {
+  return issueSession_(SHARE_SHEET_NAME, 'share_token', true);
 }
 
 function manageShareSession_(body) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return { status: 503, code: 'busy' };
   try {
-    const owner = validateOwnerToken_(body.session_token);
-    const share = !owner && validateShareToken_(body.share_token);
-    if (!owner && !share) return { status: 401, error: 'unauthorized' };
-    // A link can rotate itself, but only a Google login can reset the
-    // original lifetime. Revalidation under the lock rejects old links.
-    return body.action === 'issue_share'
-      ? issueShareSession_(share ? share.expires_at : undefined)
-      : revokeShareSession_();
+    if (!validateOwnerToken_(body.session_token)) {
+      return { status: 401, error: 'unauthorized' };
+    }
+    return body.action === 'issue_share' ? issueShareSession_() : revokeShareSession_();
   } finally {
     lock.releaseLock();
   }

@@ -347,25 +347,19 @@ describe('issue_share / revoke_share', () => {
       .toEqual({ status: 401, error: 'unauthorized' });
   });
 
-  it('lets a valid magic link rotate or revoke without extending its original expiry', () => {
+  it('refuses all link management with a magic link without invalidating it', () => {
     const { session_token } = exchange();
     const original = get({ action: 'issue_share', session_token });
-    vi.setSystemTime(TIME + 60_000);
-    const rotated = post({ action: 'issue_share', share_token: original.share_token });
-    expect(rotated.share_token).not.toBe(original.share_token);
-    expect(rotated.expires_at).toBe(original.expires_at);
-    expect(rotated.ttl_seconds).toBe(original.ttl_seconds - 60);
-    expect(post({ action: 'issue_share', share_token: original.share_token }).status).toBe(401);
-    expect(post({ action: 'revoke_share', share_token: rotated.share_token })).toEqual({ revoked: true });
-    expect(post({ action: 'revoke_share', share_token: rotated.share_token }).status).toBe(401);
-  });
-
-  it('does not rotate a link with a malformed stored expiry', () => {
-    seedSession('share_sessions', 'malformed-expiry', { 2: 'not-an-ISO-date' });
-    expect(post({ action: 'issue_share', share_token: 'malformed-expiry' })).toEqual({
-      status: 401, error: 'unauthorized',
-    });
-    expect(sheets.get('share_sessions').rows).toHaveLength(2);
+    const before = sheets.get('share_sessions').rows.length;
+    for (const action of ['issue_share', 'revoke_share']) {
+      expect(post({ action, share_token: original.share_token })).toEqual({
+        status: 401, error: 'unauthorized',
+      });
+      expect(post({ action, session_token: original.share_token }).status).toBe(401);
+    }
+    expect(sheets.get('share_sessions').rows).toHaveLength(before);
+    expect(post({ action: 'presence_owner_draft', share_token: original.share_token }).to).toBe('wake@example.com');
+    expect(post({ action: 'revoke_share', session_token })).toEqual({ revoked: true });
   });
 
   it('serializes link management and supports owner management via POST', () => {
