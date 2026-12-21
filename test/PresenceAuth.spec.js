@@ -338,13 +338,43 @@ describe('issue_share / revoke_share', () => {
     expect(get({ action: 'revoke_share', session_token })).toEqual({ revoked: true });
   });
 
-  it('a share token cannot issue or revoke share links', () => {
+  it('a share token cannot be passed as an owner session to legacy GET', () => {
     const { session_token } = exchange();
     const { share_token } = get({ action: 'issue_share', session_token });
     expect(get({ action: 'issue_share', session_token: share_token }))
       .toEqual({ status: 401, error: 'unauthorized' });
     expect(get({ action: 'revoke_share', session_token: share_token }))
       .toEqual({ status: 401, error: 'unauthorized' });
+  });
+
+  it('lets a valid magic link rotate or revoke without extending its original expiry', () => {
+    const { session_token } = exchange();
+    const original = get({ action: 'issue_share', session_token });
+    vi.setSystemTime(TIME + 60_000);
+    const rotated = post({ action: 'issue_share', share_token: original.share_token });
+    expect(rotated.share_token).not.toBe(original.share_token);
+    expect(rotated.expires_at).toBe(original.expires_at);
+    expect(rotated.ttl_seconds).toBe(original.ttl_seconds - 60);
+    expect(post({ action: 'issue_share', share_token: original.share_token }).status).toBe(401);
+    expect(post({ action: 'revoke_share', share_token: rotated.share_token })).toEqual({ revoked: true });
+    expect(post({ action: 'revoke_share', share_token: rotated.share_token }).status).toBe(401);
+  });
+
+  it('does not rotate a link with a malformed stored expiry', () => {
+    seedSession('share_sessions', 'malformed-expiry', { 2: 'not-an-ISO-date' });
+    expect(post({ action: 'issue_share', share_token: 'malformed-expiry' })).toEqual({
+      status: 401, error: 'unauthorized',
+    });
+    expect(sheets.get('share_sessions').rows).toHaveLength(2);
+  });
+
+  it('serializes link management and supports owner management via POST', () => {
+    const { session_token } = exchange();
+    const lock = LockService.getScriptLock;
+    LockService.getScriptLock = () => ({ tryLock: () => false });
+    expect(post({ action: 'issue_share', session_token })).toEqual({ status: 503, code: 'busy' });
+    LockService.getScriptLock = lock;
+    expect(post({ action: 'issue_share', session_token }).share_token).toBeTruthy();
   });
 
   it('revokes only active share rows when reissuing', () => {
@@ -863,18 +893,21 @@ describe('private history places', () => {
     return exchange().session_token;
   };
 
-  it('writes a private registration only for the actual configured Google user; never for another allowed login, share or API token', () => {
+  it('allows the configured Google user and active magic link to register places, not other sessions', () => {
     const other = signIn('other@example.com');
     const { share_token } = get({ action: 'issue_share', session_token: other });
     expect(write(other)).toEqual({ status: 403, code: 'unavailable' });
-    expect(write(undefined, { share_token, token: props.API_TOKEN })).toEqual({ status: 403, code: 'unavailable' });
+    expect(write(undefined, { share_token: props.API_TOKEN })).toEqual({ status: 403, code: 'unavailable' });
     expect(props[registry]).toBeUndefined();
     const session = signIn();
+    expect(write(undefined, { share_token })).toEqual({ ok: true });
     expect(write(session)).toEqual({ ok: true });
     expect(write(session)).toEqual({ ok: true });
     expect(write(session, { latitude: 1 })).toEqual({ status: 409, code: 'duplicate_name' });
     expect(history(other)).toEqual({ events: [] });
-    expect(post({ action: 'presence_owner_events', share_token, resolvePlaces: true })).toEqual({ events: [] });
+    expect(post({ action: 'presence_owner_events', share_token, resolvePlaces: true })).toEqual(history(session));
+    get({ action: 'revoke_share', session_token: session });
+    expect(write(undefined, { share_token })).toEqual({ status: 403, code: 'unavailable' });
     expect(JSON.parse(props[registry])).toEqual([['図書館', [0, 0]]]);
   });
 

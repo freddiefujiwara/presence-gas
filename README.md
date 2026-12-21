@@ -330,3 +330,11 @@ are sent. Results or attempted misses are stored only in the private
 storage and disclosure. A service error or a full cache leaves the raw
 history available. No location acquisition, event-sheet migration or
 additional OAuth scope is needed for this feature.
+
+### Presence の認証方法と権限
+
+有効な Presence マジックリンクは、Googleログインで使う本人向けPresenceの機能を利用できます。
+対象は履歴の登録名・地点登録とリンクの再発行／無効化を含みます。リンクの共有先にはご注意ください。
+既存のリンクは失効・期限切れの判定を維持します。マジックリンクからの再発行は元の期限を引き継ぎ、
+古いリンクを無効化します。Googleログインを使った発行だけが新しい有効期間を設定します。
+リンク管理のPOSTには既存の `session_token` または `share_token` を本文で渡します。
