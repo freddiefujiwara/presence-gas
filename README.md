@@ -10,7 +10,7 @@ know where someone is right now (for example, whether the tatami-room
 speaker should ring).
 
 
-`POST {action: "presence_owner_events", session_token: "…"}` は、Googleログイン済みのオーナーセッションに限り、`events` シートを日時の新しい順で返します。マジックリンクや `API_TOKEN` は対象外です。受付・位置取得・メール送信は実行せず、`events` シートも更新しません。既存の `PRESENCE_OWNER_SCRIPT_ID` と `PRESENCE_OWNER_SPREADSHEET_ID` が現在のプロジェクト・シートを指す場合のみ利用できます。保存済みの座標はそのまま返します。履歴に限り、人物 `owner` の表示名を `PRESENCE_HISTORY_OWNER_NAME` で指定でき、場所なしのiPhone位置取得行は `iphone` と表示します。`PRESENCE_HISTORY_PLACE_COORDINATES` は `home`・`work`・`school` をキー、`[緯度, 経度]`（数値2個）を値とするJSONオブジェクトです。設定値は実測座標のない位置取得以外の行にだけ補い、`coordinateSource: "preset"` で施設の基準点だと区別します。未設定・不正な地点は補いません。実際の値は各環境の非公開のスクリプトプロパティで管理し、リポジトリには書きません。保存済みの行や他のAPIは変更しません。
+`POST {action: "presence_owner_events", session_token: "…"}` は、Googleログイン済みのオーナーセッション (`session_token`) または有効なマジックリンク (`share_token`) に `events` シートを日時の新しい順で返します。`API_TOKEN` は対象外です。有効な既存リンクを持っていれば誰でも、座標を含むこの履歴を閲覧できます。受付・位置取得・メール送信は実行せず、`events` シートも更新しません。既存の `PRESENCE_OWNER_SCRIPT_ID` と `PRESENCE_OWNER_SPREADSHEET_ID` が現在のプロジェクト・シートを指す場合のみ利用できます。保存済みの座標はそのまま返します。履歴に限り、人物 `owner` の表示名を `PRESENCE_HISTORY_OWNER_NAME` で指定でき、場所なしのiPhone位置取得行は `iphone` と表示します。`PRESENCE_HISTORY_PLACE_COORDINATES` は `home`・`work`・`school` をキー、`[緯度, 経度]`（数値2個）を値とするJSONオブジェクトです。設定値は実測座標のない位置取得以外の行にだけ補い、`coordinateSource: "preset"` で施設の基準点だと区別します。未設定・不正な地点は補いません。実際の値は各環境の非公開のスクリプトプロパティで管理し、リポジトリには書きません。保存済みの行や他のAPIは変更しません。
 
 ## Storage
 

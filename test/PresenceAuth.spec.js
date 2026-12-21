@@ -687,15 +687,49 @@ describe('presence_owner_events', () => {
     },
   );
 
-  it('rejects missing, share, automation, expired and revoked credentials', () => {
+  it('reads the same history with a valid magic link without editing events or triggering a location request', () => {
+    const { session_token } = exchange();
+    const { share_token } = get({ action: 'issue_share', session_token });
+    const events = makeSheet([
+      ['timestamp', 'person', 'place', 'action', 'latitude', 'longitude'],
+      ['2026-01-01T02:00:00.000Z', 'owner', '', 'location', 0, 12.34],
+    ]);
+    sheets.set('events', events);
+    const before = JSON.stringify(events.rows);
+    const cacheBefore = JSON.stringify([...cache]);
+    vi.mocked(UrlFetchApp.fetch).mockClear();
+
+    expect(post({ action, share_token })).toEqual(post({ action, session_token }));
+    expect(post({ action, share_token }).events).toEqual([
+      { timestamp: '2026-01-01T02:00:00.000Z', person: 'owner', place: 'iphone', action: 'location', latitude: 0, longitude: 12.34 },
+    ]);
+    expect(JSON.stringify(events.rows)).toBe(before);
+    expect(JSON.stringify([...cache])).toBe(cacheBefore);
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(get({ action: 'issue_share', session_token: share_token })).toEqual({ status: 401, error: 'unauthorized' });
+    expect(get({ action: 'revoke_share', session_token }).revoked).toBe(true);
+    expect(post({ action, share_token })).toEqual({ status: 401, error: 'unauthorized' });
+  });
+
+  it('keeps deployment pinning in effect for a valid magic link', () => {
+    const { share_token } = get({ action: 'issue_share', session_token: exchange().session_token });
+    props.PRESENCE_OWNER_SCRIPT_ID = 'wrong-pin';
+    expect(post({ action, share_token })).toEqual({ status: 503, error: 'owner events unavailable' });
+  });
+
+  it('rejects missing, mismatched, automation, expired and revoked credentials', () => {
     const owner = exchange().session_token;
     const share = get({ action: 'issue_share', session_token: owner }).share_token;
     seedSession('owner_sessions', 'expired', { 2: new Date(TIME).toISOString() });
     seedSession('owner_sessions', 'revoked', { 3: new Date(TIME).toISOString() });
+    seedSession('share_sessions', 'expired-share', { 2: new Date(TIME).toISOString() });
+    seedSession('share_sessions', 'revoked-share', { 3: new Date(TIME).toISOString() });
     for (const credentials of [
-      {}, { share_token: share }, { session_token: share },
+      {}, { share_token: owner }, { session_token: share },
       { token: props.API_TOKEN }, { session_token: props.API_TOKEN },
+      { share_token: props.API_TOKEN }, { share_token: props.TRIP_REQUESTER_TOKEN },
       { session_token: 'expired' }, { session_token: 'revoked' },
+      { share_token: 'unknown-share' }, { share_token: 'expired-share' }, { share_token: 'revoked-share' },
     ]) {
       expect(post({ action, ...credentials })).toEqual({ status: 401, error: 'unauthorized' });
     }
