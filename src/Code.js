@@ -154,7 +154,11 @@ function isAuthorized(token) {
 const TRIP_KEY = 'trip-location-v1';
 const TRIP_RESULT_KEY = 'trip-result-v1';
 const TRIP_SECONDS = 15 * 60;
-const TRIP_REQUEST_MS = 2 * 60 * 1000;
+// Five minutes, not two: the wake mail has to reach the iPhone,
+// fire its mail automation, and wait for the owner's confirm tap.
+// A two-minute window expired before the phone even woke up, and
+// the shortcut then stopped without showing anything.
+const TRIP_REQUEST_MS = 5 * 60 * 1000;
 const TRIP_RESULT_MS = 90 * 1000;
 const TRIP_DEVICE_ACTIONS = ['trip_start', 'trip_stop', 'trip_check', 'trip_submit'];
 const TRIP_REQUESTER_ACTIONS = ['trip_request', 'trip_result'];
@@ -1064,7 +1068,7 @@ export function presenceOwnerStart_(approved) {
     // request while one is pending maps to busy above.
     const cache = CacheService.getScriptCache();
     const key = 'presence-owner-request:' + r.requestId;
-    cache.put(key, c.owner, 120);
+    cache.put(key, c.owner, TRIP_REQUEST_MS / 1000);
     try {
       presenceOwnerSendWake_(c.p, d.to, 'Presence-Location: ' + r.requestId, d.body);
     } catch (_) {

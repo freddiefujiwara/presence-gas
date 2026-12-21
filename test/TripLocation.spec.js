@@ -73,7 +73,11 @@ describe('on-demand trip snapshot', () => {
     expect(phone('trip_submit', { requestId, ...snapshot, latitude: 91 }).error).toMatch(/Invalid/);
     expect(phone('trip_submit', { requestId, ...snapshot, capturedAt: new Date(time - 6000).toISOString() }).error)
       .toMatch(/Invalid/);
+    // Still valid after two minutes: mail delivery plus the owner's
+    // confirm tap on the iPhone does not fit in the old window.
     vi.setSystemTime(time + 120000);
+    expect(phone('trip_check', { requestId })).toEqual({ pending: true });
+    vi.setSystemTime(time + 300000);
     expect(phone('trip_check', { requestId })).toEqual({ error: 'No valid request.' });
     expect(host('trip_request').requestId).not.toBe(requestId);
   });
