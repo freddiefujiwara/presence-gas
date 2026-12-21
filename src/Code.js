@@ -95,7 +95,24 @@ const PLACE_CANDIDATE_ACTIONS = [PLACE_CANDIDATE_LIST, PLACE_CANDIDATE_REGISTER,
 const NAME_PATTERN = /^[a-zA-Z0-9_.-]{1,32}$/;
 
 export function doGet(e) {
+  try {
+    return doGetInner_(e);
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function doGetInner_(e) {
   const params = (e && e.parameter) || {};
+  // UrlFetch counts are owner-only: a live owner session token.
+  // Share tokens and API_TOKEN do not unlock them (same scoping as
+  // the presence_owner_* actions).
+  if (params.action === 'urlfetch_stats') {
+    if (!validateOwnerToken_(params.session_token)) {
+      return createJsonResponse({ status: 401, error: 'unauthorized' });
+    }
+    return createJsonResponse({ ok: true, counts: urlFetchStats_() });
+  }
   if (PLACE_CANDIDATE_ACTIONS.includes(params.action)) {
     return createJsonResponse({ status: 405, code: 'method_not_allowed' });
   }
@@ -121,6 +138,14 @@ export function doGet(e) {
 }
 
 export function doPost(e) {
+  try {
+    return doPostInner_(e);
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function doPostInner_(e) {
   let body = {};
   const contents = e && e.postData && e.postData.contents ? e.postData.contents : '';
   try {
@@ -130,6 +155,12 @@ export function doPost(e) {
   }
   if (!body || typeof body !== 'object') {
     body = {};
+  }
+  if (body.action === 'urlfetch_stats') {
+    if (!validateOwnerToken_(body.session_token)) {
+      return createJsonResponse({ status: 401, error: 'unauthorized' });
+    }
+    return createJsonResponse({ ok: true, counts: urlFetchStats_() });
   }
   if (body && typeof body.action === 'string' && body.action.startsWith('trip_')) {
     return createJsonResponse(handleTripLocation(body));
@@ -436,7 +467,7 @@ export function pushPresence(current) {
     if (!url || !token) {
       return;
     }
-    UrlFetchApp.fetch(url, {
+    meteredFetch_(url, {
       method: 'post',
       contentType: 'application/json',
       payload: JSON.stringify({
@@ -807,7 +838,7 @@ function handlePlaceCandidate_(body) {
 function gsiTown_(key) {
   const [lat, lon] = key.split(',');
   try {
-    const response = UrlFetchApp.fetch(`${GSI_URL}?lat=${lat}&lon=${lon}`, {
+    const response = meteredFetch_(`${GSI_URL}?lat=${lat}&lon=${lon}`, {
       muteHttpExceptions: true,
       followRedirects: false,
     });
@@ -895,12 +926,28 @@ function resolveGsiOnce_(props, key) {
 // Editor-only operations: never route these through doGet/doPost. Logs
 // contain counts, not event data. Re-running a completed batch is safe.
 export function previewHistoryPresetBackfill() {
+  try {
+    return previewHistoryPresetBackfillInner_();
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function previewHistoryPresetBackfillInner_() {
   const result = backfillHistoryPresets_(false);
   console.log(JSON.stringify(result));
   return result;
 }
 
 export function applyHistoryPresetBackfill() {
+  try {
+    return applyHistoryPresetBackfillInner_();
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function applyHistoryPresetBackfillInner_() {
   const result = backfillHistoryPresets_(true);
   console.log(JSON.stringify(result));
   return result;
@@ -1315,7 +1362,7 @@ function verifyGoogleIdTokenOrThrow_(idToken) {
   if (!oauthClientId) {
     throw new Error('missing GOOGLE_OAUTH_CLIENT_ID');
   }
-  const response = UrlFetchApp.fetch(
+  const response = meteredFetch_(
     'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken),
     { muteHttpExceptions: true }
   );
@@ -1622,7 +1669,7 @@ export function presenceOwnerStart_(approved) {
  * so the caller reports send_unknown and never retries on its own.
  */
 export function presenceOwnerSendWake_(props, to, subject, body) {
-  const response = UrlFetchApp.fetch(props.getProperty('GMAIL_GAS_URL'), {
+  const response = meteredFetch_(props.getProperty('GMAIL_GAS_URL'), {
     method: 'post',
     contentType: 'application/json',
     payload: JSON.stringify({
@@ -1715,4 +1762,129 @@ function migrateOwnerLocationSheet_(book, eventsSheet) {
   }
   book.deleteSheet(legacy);
   return true;
+}
+
+// --- UrlFetch usage meter ---
+// Counts UrlFetchApp.fetch/fetchAll per Pacific-time day in script
+// properties (urlfetch_count_YYYY-MM-DD, 14 days kept). Counts are
+// accumulated in execution memory (pending) and flushed to script
+// properties only when pending reaches 50, when a fetch happens at
+// least 10 seconds after the first pending count and pending is at
+// least 20, before the stats are read (regardless of the pending
+// count), or at the exit of a main entry point when pending is at
+// least 20 (flushUrlFetchCountAtExit_ in a finally block).
+// Best-effort, deliberately under-counting: an execution that ends
+// with fewer than 20 pending fetches drops them instead of writing
+// script properties, so a single-fetch execution never pays a
+// property read/write for metering, and a flush that cannot take
+// the script lock promptly drops its count too. The totals are
+// therefore a lower bound, most visibly for apps made of many small
+// executions; they exist to find the heavy UrlFetch consumers, not
+// as exact accounting. One flush is one getProperty + one
+// setProperty for the day key (plus pruning of day keys older than
+// 14 days), taken under LockService.getScriptLock() so concurrent
+// executions cannot overwrite each other's increment. Metering
+// failures are swallowed and never block the real request. Reading
+// the counts (action=urlfetch_stats) is wired inside each app's
+// owner authentication; there is no unauthenticated stats response
+// here.
+var urlFetchPending_ = 0;
+var urlFetchPendingSince_ = 0;
+var urlFetchPendingDate_ = '';
+export function urlFetchPacificDate_(date) {
+  date = date || new Date();
+  try {
+    if (typeof Utilities !== 'undefined' && Utilities && Utilities.formatDate) {
+      return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    }
+  } catch (e) { /* fall through */ }
+  var parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  var part = function (t) { return parts.find(function (p) { return p.type === t; }).value; };
+  return part('year') + '-' + part('month') + '-' + part('day');
+}
+export function flushUrlFetchCount_() {
+  var lock = null;
+  try {
+    if (!urlFetchPending_) return;
+    var n = urlFetchPending_;
+    var date = urlFetchPendingDate_;
+    urlFetchPending_ = 0;
+    urlFetchPendingSince_ = 0;
+    urlFetchPendingDate_ = '';
+    if (typeof LockService !== 'undefined' && LockService) {
+      lock = LockService.getScriptLock();
+      // Short wait only: metering must not stall the real work, and
+      // a count dropped here is part of the best-effort under-count
+      // described above.
+      if (!lock.tryLock(1000)) return;
+    }
+    try {
+      var props = PropertiesService.getScriptProperties();
+      var key = 'urlfetch_count_' + date;
+      var current = parseInt(props.getProperty(key), 10);
+      props.setProperty(key, String((isFinite(current) && current > 0 ? current : 0) + n));
+      if (props.getProperties && props.deleteProperty) {
+        var cutoffDate = new Date(date + 'T00:00:00Z');
+        cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+        var cutoff = cutoffDate.toISOString().slice(0, 10);
+        Object.keys(props.getProperties()).forEach(function (k) {
+          var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+          if (m && m[1] < cutoff) props.deleteProperty(k);
+        });
+      }
+    } finally {
+      if (lock) lock.releaseLock();
+    }
+  } catch (e) { /* metering only */ }
+}
+export function flushUrlFetchCountAtExit_() {
+  if (urlFetchPending_ < 20) {
+    // Drop small executions: no property read/write at exit (see
+    // the under-counting note above).
+    urlFetchPending_ = 0;
+    urlFetchPendingSince_ = 0;
+    urlFetchPendingDate_ = '';
+    return;
+  }
+  flushUrlFetchCount_();
+}
+export function recordUrlFetch_(count) {
+  try {
+    var n = Math.floor(Number(count == null ? 1 : count));
+    if (!isFinite(n) || n <= 0) return;
+    var now = Date.now();
+    var today = urlFetchPacificDate_();
+    if (urlFetchPending_ > 0 && urlFetchPendingDate_ !== today) {
+      flushUrlFetchCount_();
+    }
+    if (urlFetchPending_ === 0) {
+      urlFetchPendingSince_ = now;
+      urlFetchPendingDate_ = today;
+    }
+    urlFetchPending_ += n;
+    if (urlFetchPending_ >= 50 ||
+        (urlFetchPending_ >= 20 && now - urlFetchPendingSince_ >= 10000)) {
+      flushUrlFetchCount_();
+    }
+  } catch (e) { /* metering only */ }
+}
+export function meteredFetch_() {
+  recordUrlFetch_(1);
+  return UrlFetchApp.fetch.apply(UrlFetchApp, arguments);
+}
+export function meteredFetchAll_(requests) {
+  recordUrlFetch_(requests && requests.length ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+}
+export function urlFetchStats_() {
+  flushUrlFetchCount_();
+  var counts = {};
+  try {
+    var all = PropertiesService.getScriptProperties().getProperties();
+    Object.keys(all).forEach(function (k) {
+      var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (m) counts[m[1]] = parseInt(all[k], 10) || 0;
+    });
+  } catch (e) { /* empty */ }
+  return counts;
 }
