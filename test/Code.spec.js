@@ -13,7 +13,10 @@ function makeSheet() {
         return { getValue: () => rows[row - 1][col - 1] };
       }
       return {
-        getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice())
+        getValues: () => rows.slice(row - 1, row - 1 + numRows).map((r) => r.slice()),
+        setValues: (values) => values.forEach((v, i) => {
+          v.forEach((cell, j) => { rows[row - 1 + i][col - 1 + j] = cell; });
+        })
       };
     },
     deleteRow: (row) => rows.splice(row - 1, 1)
@@ -199,7 +202,7 @@ describe('presence-gas', () => {
   });
 
   it('lists events in ascending timestamp order', () => {
-    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow(['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']);
     sheet.appendRow(['2026-11-21T10:00:00.000Z', 'alice', 'home', 'leave']);
     sheet.appendRow(['2026-11-21T08:00:00.000Z', 'alice', 'home', 'arrive']);
     sheet.appendRow(['2026-11-21T09:00:00.000Z', 'bob', 'work', 'arrive']);
@@ -212,9 +215,24 @@ describe('presence-gas', () => {
     ]);
   });
 
+it('lists owner location rows with coordinates but keeps presence from arrive/leave', () => {
+    sheet.appendRow(['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']);
+    sheet.appendRow(['2026-11-21T08:00:00.000Z', 'owner', 'home', 'arrive']);
+    sheet.appendRow(['2026-11-21T09:00:00.000Z', 'owner', '', 'location', 1.235, -2.346]);
+    Code.doGet({ parameter: { token: 'secret-token', events: '1' } });
+    expect(lastJson().events[1]).toEqual({
+      timestamp: '2026-11-21T09:00:00.000Z', person: 'owner', place: '',
+      action: 'location', latitude: 1.235, longitude: -2.346
+    });
+    Code.doGet({ parameter: { token: 'secret-token', person: 'owner' } });
+    expect(lastJson()).toMatchObject({ present: true, place: 'home', action: 'arrive' });
+    Code.doGet({ parameter: { token: 'secret-token' } });
+    expect(Object.keys(lastJson().persons)).toEqual(['owner']);
+  });
+
   it('filters events by person and enforces ALLOWED_PERSONS', () => {
     props.ALLOWED_PERSONS = 'alice,bob';
-    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow(['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']);
     sheet.appendRow(['2026-11-21T08:00:00.000Z', 'alice', 'home', 'arrive']);
     sheet.appendRow(['2026-11-21T09:00:00.000Z', 'bob', 'work', 'arrive']);
     Code.doGet({ parameter: { token: 'secret-token', events: '1', person: 'alice' } });
@@ -227,7 +245,7 @@ describe('presence-gas', () => {
   });
 
   it('filters events by since (date and datetime)', () => {
-    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow(['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']);
     sheet.appendRow(['2026-11-20T23:59:59.000Z', 'alice', 'home', 'arrive']);
     sheet.appendRow(['2026-11-21T00:00:00.000Z', 'alice', 'home', 'leave']);
     sheet.appendRow(['2026-11-21T12:00:00.000Z', 'alice', 'work', 'arrive']);
@@ -253,7 +271,7 @@ describe('presence-gas', () => {
 
   it('prunes events older than the retention window on write', () => {
     const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000).toISOString();
-    sheet.appendRow(['timestamp', 'person', 'place', 'action']);
+    sheet.appendRow(['timestamp', 'person', 'place', 'action', 'latitude', 'longitude']);
     sheet.appendRow([old, 'alice', 'home', 'arrive']);
     Code.doPost({ postData: { contents: JSON.stringify({ token: 'secret-token', person: 'alice', place: 'work', action: 'arrive' }) } });
     expect(sheet.rows.length).toBe(2); // header + the new event only
