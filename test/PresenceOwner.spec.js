@@ -144,6 +144,31 @@ describe('presenceOwnerConfig_', () => {
     scriptId = 'other-script';
     expect(Code.presenceOwnerConfig_()).toBeNull();
   });
+
+  it('normalizes the sender and recipient addresses', () => {
+    props.PRESENCE_OWNER_EMAIL = '  Owner@Example.COM ';
+    props.PRESENCE_OWNER_RECIPIENT = ' Wake@Example.com';
+    const config = Code.presenceOwnerConfig_();
+    expect(config.owner).toBe(OWNER);
+    expect(config.recipient).toBe(RECIPIENT);
+  });
+
+  it('fails closed when the recipient is the sender', () => {
+    for (const recipient of [OWNER, ' OWNER@example.com ', 'owner@EXAMPLE.COM']) {
+      props.PRESENCE_OWNER_RECIPIENT = recipient;
+      expect(Code.presenceOwnerConfig_()).toBeNull();
+    }
+  });
+
+  it.each([
+    ['PRESENCE_OWNER_EMAIL', 'not-an-address'],
+    ['PRESENCE_OWNER_EMAIL', 'owner@'],
+    ['PRESENCE_OWNER_RECIPIENT', 'wake.example.com'],
+    ['PRESENCE_OWNER_RECIPIENT', 'wake@ example.com'],
+  ])('fails closed for a malformed %s', (key, value) => {
+    props[key] = value;
+    expect(Code.presenceOwnerConfig_()).toBeNull();
+  });
 });
 
 describe('no HTML frontend in this project', () => {
@@ -474,6 +499,7 @@ describe('presenceOwnerStart_', () => {
       token: props.GMAIL_GAS_TOKEN,
       id: 'presence-owner-once',
       round: 1,
+      from: OWNER,
       to: RECIPIENT,
       subject: `Presence-Location: ${REQUEST_ID}`,
       message: draft.body,
@@ -607,8 +633,16 @@ describe('presenceOwnerStart_', () => {
 
 describe('presenceOwnerSendWake_', () => {
   const send = () => Code.presenceOwnerSendWake_(
-    PropertiesService.getScriptProperties(), RECIPIENT, 'Subject', 'Body',
+    PropertiesService.getScriptProperties(), OWNER, RECIPIENT, 'Subject', 'Body',
   );
+
+  it('passes the draft sender and recipient to gmail-gas', () => {
+    send();
+    const [, options] = global.UrlFetchApp.fetch.mock.calls[0];
+    const payload = JSON.parse(options.payload);
+    expect(payload.from).toBe(OWNER);
+    expect(payload.to).toBe(RECIPIENT);
+  });
 
   it('accepts only a confirmed gmail-gas send', () => {
     expect(() => send()).not.toThrow();

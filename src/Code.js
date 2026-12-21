@@ -850,10 +850,13 @@ function exchangeSession_(idToken) {
 // The flow still fails closed unless every check below passes:
 //
 // - PRESENCE_OWNER_EMAIL / PRESENCE_OWNER_RECIPIENT script properties
-//   name the owner account (the wake-mail sender shown in the draft)
-//   and the wake-mail recipient. They are properties, not literals,
-//   so no personal address or project / spreadsheet identifier is
-//   committed to this public repository.
+//   name the wake-mail sender (From, the owner account gmail-gas
+//   sends as) and the wake-mail recipient (To). They must be two
+//   different addresses: a recipient equal to the sender fails
+//   closed, so the wake mail cannot silently go to the sending
+//   account instead of the intended receiving address. They are
+//   properties, not literals, so no personal address or project /
+//   spreadsheet identifier is committed to this public repository.
 // - PRESENCE_OWNER_SCRIPT_ID pins the one project allowed to run the
 //   flow (a staging copy stays unavailable unless staging's own
 //   script ID is set in the staging project's properties on purpose).
@@ -910,12 +913,19 @@ function handlePresenceOwnerAction_(body) {
   return presenceOwnerResult_(body.requestId);
 }
 
+const PRESENCE_OWNER_ADDRESS = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export function presenceOwnerConfig_() {
   const props = PropertiesService.getScriptProperties();
-  const owner = props.getProperty('PRESENCE_OWNER_EMAIL');
-  const recipient = props.getProperty('PRESENCE_OWNER_RECIPIENT');
+  const ownerRaw = props.getProperty('PRESENCE_OWNER_EMAIL');
+  const recipientRaw = props.getProperty('PRESENCE_OWNER_RECIPIENT');
   const scriptId = props.getProperty('PRESENCE_OWNER_SCRIPT_ID');
-  if (!owner || !recipient || !scriptId) return null;
+  if (!ownerRaw || !recipientRaw || !scriptId) return null;
+  const owner = ownerRaw.trim().toLowerCase();
+  const recipient = recipientRaw.trim().toLowerCase();
+  if (!PRESENCE_OWNER_ADDRESS.test(owner) ||
+      !PRESENCE_OWNER_ADDRESS.test(recipient) ||
+      owner === recipient) return null;
   if (ScriptApp.getScriptId() !== scriptId) return null;
   return { owner: owner, recipient: recipient, p: props };
 }
@@ -1056,7 +1066,7 @@ export function presenceOwnerStart_(approved) {
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, 120);
     try {
-      presenceOwnerSendWake_(c.p, d.to, 'Presence-Location: ' + r.requestId, d.body);
+      presenceOwnerSendWake_(c.p, d.from, d.to, 'Presence-Location: ' + r.requestId, d.body);
     } catch (_) {
       cache.remove(key);
       return { code: 'send_unknown' };
@@ -1070,12 +1080,15 @@ export function presenceOwnerStart_(approved) {
 /**
  * Sends the one wake mail through gmail-gas's existing bridge_send
  * action instead of MailApp, so this project holds no mail scope
- * and Gmail stays touched by gmail-gas alone. bridge_send needs a
- * locator id/round; the subject carries the request ID exactly as
- * before. Throws unless gmail-gas confirms the send, so the caller
+ * and Gmail stays touched by gmail-gas alone. The draft's From is
+ * passed along: gmail-gas only accepts it when it is the account
+ * it sends as, so a mismatched sender fails closed instead of
+ * sending from another address. bridge_send needs a locator
+ * id/round; the subject carries the request ID exactly as before.
+ * Throws unless gmail-gas confirms the send, so the caller
  * reports send_unknown and never retries on its own.
  */
-export function presenceOwnerSendWake_(props, to, subject, body) {
+export function presenceOwnerSendWake_(props, from, to, subject, body) {
   const response = UrlFetchApp.fetch(props.getProperty('GMAIL_GAS_URL'), {
     method: 'post',
     contentType: 'application/json',
@@ -1084,6 +1097,7 @@ export function presenceOwnerSendWake_(props, to, subject, body) {
       token: props.getProperty('GMAIL_GAS_TOKEN'),
       id: 'presence-owner-once',
       round: 1,
+      from: from,
       to: to,
       subject: subject,
       message: body,
