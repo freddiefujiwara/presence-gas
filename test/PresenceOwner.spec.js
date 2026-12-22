@@ -212,6 +212,8 @@ describe('presenceReception_', () => {
     active: true,
     expiresAt: new Date(TIME + minutes * 60 * 1000).toISOString(),
     remainingSec: minutes * 60,
+      repeat: false,
+      repeatCode: 'off',
   });
 
   it('opens for 15 minutes by default choice and for 2 hours while out', () => {
@@ -248,6 +250,8 @@ describe('presenceReception_', () => {
     vi.setSystemTime(TIME + 60000);
     expect(Code.presenceReception_('ensure', 120)).toEqual({
       code: 'open', active: true, expiresAt: new Date(deadline).toISOString(), remainingSec: 840,
+      repeat: false,
+      repeatCode: 'off',
     });
     expect(Code.presenceReception_('ensure', 45)).toEqual({ code: 'invalid_duration' });
     // Deadline and pending request are preserved; a reception id
@@ -270,6 +274,8 @@ describe('presenceReception_', () => {
       active: true,
       expiresAt: new Date(TIME + 121 * 60 * 1000).toISOString(),
       remainingSec: 7200,
+      repeat: false,
+      repeatCode: 'off',
     });
     expect(JSON.parse(cache.get('trip-location-v1').value))
       .toEqual(expect.objectContaining({ expires: TIME + 121 * 60 * 1000, repeat: false }));
@@ -297,6 +303,8 @@ describe('presenceReception_', () => {
       active: true,
       expiresAt: new Date(TIME + 15 * 60 * 1000).toISOString(),
       remainingSec: 839,
+      repeat: false,
+      repeatCode: 'off',
     });
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
@@ -479,6 +487,8 @@ describe('presenceOwnerDraft_', () => {
       active: true,
       expiresAt: new Date(TIME + 15 * 60 * 1000).toISOString(),
       remainingSec: 900,
+      repeat: false,
+      repeatCode: 'off',
     });
     const draft = Code.presenceOwnerDraft_();
     expect(draft.to).toBe(RECIPIENT);
@@ -533,6 +543,8 @@ describe('presenceOwnerStart_', () => {
       active: true,
       expiresAt: new Date(TIME + 15 * 60 * 1000).toISOString(),
       remainingSec: 900,
+      repeat: false,
+      repeatCode: 'off',
     });
     expect(cache.get('presence-owner-request:123e4567-e89b-12d3-a456-426614174001'))
       .toEqual({ value: OWNER, ttl: 300 });
@@ -999,5 +1011,33 @@ describe('presenceRepeatTick', () => {
     expect(Code.presenceOwnerStart_(draft, true, oldId)).toEqual({ code: 'repeat_off' });
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
     expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_off' });
+  });
+  it('reports the GAS-confirmed repeat start and halted state', () => {
+    const opened = Code.presenceReception_('open', 15, true);
+    expect(opened.repeat).toBe(true);
+    expect(opened.repeatCode).toBe('waiting');
+    expect(Code.presenceReception_('status').repeatCode).toBe('measuring');
+    const st = JSON.parse(cache.get('presence-repeat-v1').value);
+    st.halted = true;
+    cache.set('presence-repeat-v1', { value: JSON.stringify(st), ttl: 21600 });
+    expect(Code.presenceReception_('status').repeatCode).toBe('repeat_halted');
+    // Stale state from a previous reception does not halt this one.
+    st.receptionId = 'old';
+    cache.set('presence-repeat-v1', { value: JSON.stringify(st), ttl: 21600 });
+    expect(Code.presenceReception_('status').repeatCode).toBe('measuring');
+  });
+
+  it('reports an unconfirmed first send instead of measuring', () => {
+    mailError = new Error('mail down');
+    const opened = Code.presenceReception_('open', 15, true);
+    expect(opened.code).toBe('open');
+    expect(opened.repeatCode).toBe('send_unknown');
+  });
+
+  it('does not confirm close while a send holds the user lock', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    userLockOk = false;
+    expect(Code.presenceReception_('close')).toEqual({ code: 'busy', active: true });
+    expect(Code.presenceReception_('status').code).toBe('open');
   });
 });

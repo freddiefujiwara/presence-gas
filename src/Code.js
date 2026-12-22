@@ -1543,13 +1543,24 @@ function presenceReceptionState_(cache, now) {
   return state;
 }
 
-function presenceReceptionOpenResult_(expires, now) {
+function presenceReceptionOpenResult_(expires, now, repeat, repeatCode) {
   return {
     code: 'open',
     active: true,
     expiresAt: new Date(expires).toISOString(),
     remainingSec: Math.ceil((expires - now) / 1000),
+    repeat: repeat === true,
+    repeatCode: repeatCode || (repeat ? 'measuring' : 'off'),
   };
+}
+
+function presenceRepeatCode_(cache, reception) {
+  if (!reception.repeat) return 'off';
+  const raw = cache.get(PRESENCE_REPEAT_KEY);
+  const state = raw ? JSON.parse(raw) : null;
+  if (state && state.receptionId && reception.id &&
+      state.receptionId !== reception.id) return 'measuring';
+  return state && state.halted ? 'repeat_halted' : 'measuring';
 }
 
 /**
@@ -1591,7 +1602,7 @@ function presenceReceptionInner_(action, durationMinutes, repeat) {
             cache.put(TRIP_KEY, JSON.stringify(existing),
               Math.ceil((existing.expires - now) / 1000));
           }
-          return presenceReceptionOpenResult_(existing.expires, now);
+          return presenceReceptionOpenResult_(existing.expires, now, existing.repeat, presenceRepeatCode_(cache, existing));
         }
       }
       const expires = now + durationMinutes * 60 * 1000;
@@ -1599,7 +1610,7 @@ function presenceReceptionInner_(action, durationMinutes, repeat) {
       cache.remove(PRESENCE_REPEAT_KEY);
       cache.put(TRIP_KEY, JSON.stringify({ expires, repeat: repeat === true, id: Utilities.getUuid() }),
         durationMinutes * 60);
-      return presenceReceptionOpenResult_(expires, now);
+      return presenceReceptionOpenResult_(expires, now, repeat);
     }
     if (action === 'close') {
       cache.remove(TRIP_KEY);
@@ -1609,13 +1620,25 @@ function presenceReceptionInner_(action, durationMinutes, repeat) {
     }
     const state = presenceReceptionState_(cache, now);
     if (!state) return { code: 'closed', active: false, remainingSec: 0 };
-    return presenceReceptionOpenResult_(state.expires, now);
+    return presenceReceptionOpenResult_(state.expires, now, state.repeat, presenceRepeatCode_(cache, state));
   } finally {
     lock.releaseLock();
   }
 }
 
 export function presenceReception_(action, durationMinutes, repeat) {
+  // Serialize close with any in-flight wake-mail send (which holds
+  // the user lock): the stop response is only returned after that
+  // send has finished, so no mail completes after a confirmed stop.
+  if (action === 'close') {
+    const userLock = LockService.getUserLock();
+    if (!userLock.tryLock(30000)) return { code: 'busy', active: true };
+    try {
+      return presenceReceptionInner_(action, durationMinutes, repeat);
+    } finally {
+      userLock.releaseLock();
+    }
+  }
   const result = presenceReceptionInner_(action, durationMinutes, repeat);
   // The first automatic measurement is sent by GAS too, never by
   // the browser, so the two cannot duplicate it. The tick itself
@@ -1623,7 +1646,8 @@ export function presenceReception_(action, durationMinutes, repeat) {
   // running repeat is not sent twice.
   if (repeat && result && result.code === 'open' &&
       (action === 'open' || action === 'ensure')) {
-    presenceRepeatTick();
+    const tick = presenceRepeatTick();
+    result.repeatCode = tick.code;
   }
   return result;
 }

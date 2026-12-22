@@ -560,6 +560,8 @@ describe('presence_owner_* POST actions', () => {
       active: true,
       expiresAt: new Date(TIME + 10 * 60 * 1000).toISOString(),
       remainingSec: 600,
+      repeat: false,
+      repeatCode: 'off',
     });
     expect(post({ action: 'presence_reception_ensure', share_token, durationMinutes: 120 }).remainingSec)
       .toBe(600);
@@ -577,6 +579,8 @@ describe('presence_owner_* POST actions', () => {
       active: true,
       expiresAt: new Date(TIME + 120 * 60 * 1000).toISOString(),
       remainingSec: 7200,
+      repeat: false,
+      repeatCode: 'off',
     });
     expect(post({ action: 'presence_reception_status', share_token }).remainingSec)
       .toBe(7200);
