@@ -566,7 +566,7 @@ describe('presence_owner_* POST actions', () => {
     expect(post({
       action: 'presence_reception_open',
       share_token,
-      durationMinutes: 30,
+      durationMinutes: 45,
     })).toEqual({ code: 'invalid_duration' });
     expect(post({
       action: 'presence_reception_open',

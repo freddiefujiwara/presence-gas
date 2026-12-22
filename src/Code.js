@@ -1435,7 +1435,8 @@ function exchangeSession_(idToken) {
 // - The reception must be open before a draft can be produced or a
 //   request started. The owner opens it from /presence for 15
 //   minutes (the default) or 2 hours (while out) with
-//   presence_reception_open, watches the remaining time with
+//   presence_reception_open (15/30/60 minutes or 2/4 hours),
+//   watches the remaining time with
 //   presence_reception_status, and can stop it at once with
 //   presence_reception_close. Opening the reception by itself
 //   fetches no location and sends no mail; each explicit owner
@@ -1461,7 +1462,7 @@ const PRESENCE_OWNER_ACTIONS = [
   'presence_owner_start',
   'presence_owner_result',
 ];
-const PRESENCE_RECEPTION_DURATIONS = [15, 120];
+const PRESENCE_RECEPTION_DURATIONS = [15, 30, 60, 120, 240];
 
 function handlePresenceOwnerAction_(body) {
   const authorized =
@@ -1551,7 +1552,7 @@ function presenceReceptionOpenResult_(expires, now) {
 /**
  * presence_reception_status / _open / _ensure / _close. The reception is the
  * shared TRIP_KEY entry: open replaces it with {expires} for the
- * chosen duration (15 or 120 minutes only); ensure preserves an
+ * chosen duration (15/30/60/120/240 minutes only); ensure preserves an
  * already-open entry. Opening a new reception drops any unread
  * result, close erases it and any unread result at once, and
  * status reports the remaining time (an expired entry is erased

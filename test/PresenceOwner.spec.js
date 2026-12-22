@@ -232,7 +232,7 @@ describe('presenceReception_', () => {
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
-  it.each([15, 120])('ensures a new %i-minute reception without sending mail', (minutes) => {
+  it.each([15, 30, 60, 120, 240])('ensures a new %i-minute reception without sending mail', (minutes) => {
     expect(Code.presenceReception_('ensure', minutes)).toEqual(openShape(minutes));
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
@@ -249,7 +249,7 @@ describe('presenceReception_', () => {
     expect(Code.presenceReception_('ensure', 120)).toEqual({
       code: 'open', active: true, expiresAt: new Date(deadline).toISOString(), remainingSec: 840,
     });
-    expect(Code.presenceReception_('ensure', 30)).toEqual({ code: 'invalid_duration' });
+    expect(Code.presenceReception_('ensure', 45)).toEqual({ code: 'invalid_duration' });
     expect(cache.get('trip-location-v1')).toEqual(current);
     expect(cache.get('trip-result-v1')).toEqual(result);
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
@@ -272,9 +272,9 @@ describe('presenceReception_', () => {
       .toEqual({ error: 'No valid request.' });
   });
 
-  it('rejects every duration other than 15 or 120 without touching state', () => {
+  it('rejects every duration outside 15/30/60/120/240 without touching state', () => {
     expect(Code.presenceReception_('open', 15)).toEqual(openShape(15));
-    for (const duration of [0, 14, 16, 30, 119, 121, -15, '15', '120', null, undefined, NaN]) {
+    for (const duration of [0, 14, 16, 45, 90, 119, 121, 180, 241, -15, '15', '120', null, undefined, NaN]) {
       expect(Code.presenceReception_('open', duration))
         .toEqual({ code: 'invalid_duration' });
       expect(JSON.parse(cache.get('trip-location-v1').value))
