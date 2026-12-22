@@ -1593,6 +1593,7 @@ export function presenceReception_(action, durationMinutes, repeat) {
       }
       const expires = now + durationMinutes * 60 * 1000;
       cache.remove(TRIP_RESULT_KEY);
+      cache.remove(PRESENCE_REPEAT_KEY);
       cache.put(TRIP_KEY, JSON.stringify({ expires, repeat: repeat === true }),
         durationMinutes * 60);
       return presenceReceptionOpenResult_(expires, now);
@@ -1600,6 +1601,7 @@ export function presenceReception_(action, durationMinutes, repeat) {
     if (action === 'close') {
       cache.remove(TRIP_KEY);
       cache.remove(TRIP_RESULT_KEY);
+      cache.remove(PRESENCE_REPEAT_KEY);
       return { code: 'closed', active: false, remainingSec: 0 };
     }
     const state = presenceReceptionState_(cache, now);
@@ -1659,6 +1661,11 @@ export function presenceOwnerStart_(approved, fromTick) {
       presenceOwnerSendWake_(c.p, d.to, 'Presence-Location: ' + r.requestId, d.body);
     } catch (_) {
       cache.remove(key);
+      // The mail may or may not have left: never let the repeat
+      // tick send another one for this reception.
+      cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+        lastStartedAt: Date.now(), halted: true,
+      }), 6 * 60 * 60);
       return { code: 'send_unknown' };
     }
     cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
@@ -1765,12 +1772,20 @@ export function presenceRepeatTick() {
   if (!reception.repeat) return { code: 'repeat_off' };
   const raw = cache.get(PRESENCE_REPEAT_KEY);
   const state = raw ? JSON.parse(raw) : null;
+  if (state && state.halted) return { code: 'repeat_halted' };
   if (state && state.requestId) {
     const result = presenceOwnerResult_(state.requestId);
-    if (result.code !== 'waiting') {
+    if (result.code === 'received') {
       cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
         lastStartedAt: state.lastStartedAt,
       }), 6 * 60 * 60);
+    } else if (result.code !== 'waiting') {
+      // Unconfirmed outcome: stop repeating instead of sending
+      // the next mail on top of an unknown state.
+      cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+        lastStartedAt: state.lastStartedAt, halted: true,
+      }), 6 * 60 * 60);
+      return { code: 'repeat_halted' };
     }
   }
   const lastStartedAt = state ? state.lastStartedAt : 0;

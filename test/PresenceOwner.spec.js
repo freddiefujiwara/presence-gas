@@ -939,6 +939,28 @@ describe('presenceRepeatTick', () => {
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
+  it('halts repeating after an unknown send outcome', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    mailError = new Error('mail down');
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'send_unknown' });
+    mailError = null;
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('halts repeating when the previous result is unconfirmed', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    expect(Code.presenceRepeatTick().code).toBe('waiting');
+    // Result key disappears without a location (expired/consumed).
+    cache.delete(`presence-owner-request:${REQUEST_ID}`);
+    vi.setSystemTime(TIME + 60 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('respects a manual measurement start for the interval', () => {
     expect(Code.presenceReception_('open', 30, true).code).toBe('open');
     const draft = Code.presenceOwnerDraft_();
