@@ -1033,9 +1033,14 @@ describe('presenceRepeatTick', () => {
     cache.set('presence-repeat-v1', { value: JSON.stringify(st), ttl: 21600 });
     expect(Code.presenceReception_('status').repeatCode)
       .toBe('repeat_not_started');
-    // No repeat state at all is likewise not measuring, even
-    // though reception consented to repeating.
+    // Cache eviction alone does not lose the confirmed state:
+    // the durable property copy still reports measuring.
     cache.delete('presence-repeat-v1');
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('measuring');
+    // No repeat state anywhere is likewise not measuring, even
+    // though reception consented to repeating.
+    delete props.PRESENCE_REPEAT_STATE_V1;
     expect(Code.presenceReception_('status').repeatCode)
       .toBe('repeat_not_started');
     // A matching state without a confirmed send is not measuring.
@@ -1111,6 +1116,62 @@ describe('presenceRepeatTick', () => {
       value: JSON.stringify({ lastStartedAt: TIME, receptionId: null }),
       ttl: 21600,
     });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_not_started');
+  });
+
+  it('keeps a halt after cache eviction via the durable copy', () => {
+    mailError = new Error('mail down');
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    mailError = null;
+    expect(JSON.parse(props.PRESENCE_REPEAT_STATE_V1).halted).toBe(true);
+    cache.delete('presence-repeat-v1');
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    // Closing clears both copies, so a fresh reception can start.
+    expect(Code.presenceReception_('close').code).toBe('closed');
+    expect(props.PRESENCE_REPEAT_STATE_V1).toBeUndefined();
+    expect(Code.presenceReception_('open', 15, true).repeatCode)
+      .toBe('waiting');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not resend after cache eviction of a measuring state', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    cache.delete('presence-repeat-v1');
+    vi.setSystemTime(TIME + 60 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'waiting_interval' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets either durable or cache halt win over measuring', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    const id = JSON.parse(cache.get('trip-location-v1').value).id;
+    // Durable copy halted, cache still measuring.
+    props.PRESENCE_REPEAT_STATE_V1 = JSON.stringify(
+      { lastStartedAt: TIME, halted: true, receptionId: id });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    // Durable copy unreadable.
+    props.PRESENCE_REPEAT_STATE_V1 = 'not-json';
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    // Durable copy newer than the cache copy wins.
+    props.PRESENCE_REPEAT_STATE_V1 = JSON.stringify(
+      { lastStartedAt: TIME + 60000, receptionId: id });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('measuring');
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'waiting_interval' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    // Neither copy proving a start is not measuring.
+    cache.set('presence-repeat-v1', {
+      value: JSON.stringify({ receptionId: id }), ttl: 21600,
+    });
+    props.PRESENCE_REPEAT_STATE_V1 = JSON.stringify({ receptionId: id });
     expect(Code.presenceReception_('status').repeatCode)
       .toBe('repeat_not_started');
   });

@@ -1464,14 +1464,24 @@ const PRESENCE_OWNER_ACTIONS = [
 ];
 const PRESENCE_RECEPTION_DURATIONS = [15, 30, 60, 120, 240];
 const PRESENCE_REPEAT_KEY = 'presence-repeat-v1';
+// Durable copy of the repeat state: CacheService entries can be
+// evicted at any time, and a halted state that only lived in the
+// cache would let automatic sending resume after eviction.
+const PRESENCE_REPEAT_PROPERTY = 'PRESENCE_REPEAT_STATE_V1';
 const PRESENCE_MEASURE_INTERVAL_MS = 3 * 60 * 1000;
 
 function handlePresenceOwnerAction_(body) {
-  const authorized =
-    (body.session_token && validateOwnerToken_(body.session_token)) ||
-    (body.share_token && validateShareToken_(body.share_token));
-  if (!authorized) {
+  const owner = body.session_token && validateOwnerToken_(body.session_token);
+  const share = !owner && body.share_token && validateShareToken_(body.share_token);
+  if (!owner && !share) {
     return { status: 401, error: 'unauthorized' };
+  }
+  // Repeat measuring is the owner's own operation: a share
+  // (magic-link) session may open reception and request one
+  // location, but may never start or upgrade to 3-minute repeat
+  // measuring. Checked before any state changes.
+  if (body.repeat === true && !owner) {
+    return { code: 'repeat_owner_only' };
   }
   if (body.action.startsWith('presence_reception_')) {
     return presenceReception_(
@@ -1563,14 +1573,41 @@ function presenceReceptionOpenResult_(expires, now, repeat, repeatCode) {
  * yet" and sent on top of: automatic sending stays stopped until
  * the owner stops and restarts reception.
  */
-function presenceRepeatState_(cache) {
-  const raw = cache.get(PRESENCE_REPEAT_KEY);
+function presenceRepeatParse_(raw) {
   if (!raw) return null;
   try {
     return JSON.parse(raw);
   } catch (_) {
     return { halted: true, corrupt: true };
   }
+}
+
+function presenceRepeatState_(cache) {
+  const fromCache = presenceRepeatParse_(cache.get(PRESENCE_REPEAT_KEY));
+  const fromProps = presenceRepeatParse_(
+    PropertiesService.getScriptProperties().getProperty(PRESENCE_REPEAT_PROPERTY));
+  if (!fromCache) return fromProps;
+  if (!fromProps) return fromCache;
+  // Either copy reporting a halt (or being unreadable) wins: a
+  // halt must survive cache eviction and never be overridden by
+  // the other copy's older measuring state.
+  if (fromCache.halted) return fromCache;
+  if (fromProps.halted) return fromProps;
+  return (fromProps.lastStartedAt || 0) > (fromCache.lastStartedAt || 0)
+    ? fromProps : fromCache;
+}
+
+function presenceRepeatSave_(cache, state) {
+  const raw = JSON.stringify(state);
+  cache.put(PRESENCE_REPEAT_KEY, raw, 6 * 60 * 60);
+  PropertiesService.getScriptProperties()
+    .setProperty(PRESENCE_REPEAT_PROPERTY, raw);
+}
+
+function presenceRepeatClear_(cache) {
+  cache.remove(PRESENCE_REPEAT_KEY);
+  PropertiesService.getScriptProperties()
+    .deleteProperty(PRESENCE_REPEAT_PROPERTY);
 }
 
 function presenceRepeatCode_(cache, reception) {
@@ -1637,7 +1674,7 @@ function presenceReceptionInner_(action, durationMinutes, repeat) {
       }
       const expires = now + durationMinutes * 60 * 1000;
       cache.remove(TRIP_RESULT_KEY);
-      cache.remove(PRESENCE_REPEAT_KEY);
+      presenceRepeatClear_(cache);
       cache.put(TRIP_KEY, JSON.stringify({ expires, repeat: repeat === true, id: Utilities.getUuid() }),
         durationMinutes * 60);
       return presenceReceptionOpenResult_(expires, now, repeat);
@@ -1645,7 +1682,7 @@ function presenceReceptionInner_(action, durationMinutes, repeat) {
     if (action === 'close') {
       cache.remove(TRIP_KEY);
       cache.remove(TRIP_RESULT_KEY);
-      cache.remove(PRESENCE_REPEAT_KEY);
+      presenceRepeatClear_(cache);
       return { code: 'closed', active: false, remainingSec: 0 };
     }
     const state = presenceReceptionState_(cache, now);
@@ -1746,18 +1783,18 @@ export function presenceOwnerStart_(approved, fromTick, receptionId) {
       // reception halted (a manual send has no tick receptionId),
       // so status can report the halt for exactly this reception.
       const haltedReception = presenceReceptionState_(cache, Date.now());
-      cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+      presenceRepeatSave_(cache, {
         lastStartedAt: Date.now(), halted: true,
         receptionId: receptionId || (haltedReception && haltedReception.id) || null,
-      }), 6 * 60 * 60);
+      });
       return { code: 'send_unknown' };
     }
     const current = presenceReceptionState_(cache, Date.now());
-    cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+    presenceRepeatSave_(cache, {
       lastStartedAt: Date.now(),
       requestId: fromTick ? r.requestId : null,
       receptionId: receptionId || (current && current.id) || null,
-    }), 6 * 60 * 60);
+    });
     return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
   } finally {
     lock.releaseLock();
@@ -1850,7 +1887,7 @@ export function presenceRepeatTick() {
   const now = Date.now();
   const reception = presenceReceptionState_(cache, now);
   if (!reception) {
-    cache.remove(PRESENCE_REPEAT_KEY);
+    presenceRepeatClear_(cache);
     return { code: 'closed' };
   }
   // Repeat measuring only when the owner explicitly chose it when
@@ -1860,38 +1897,38 @@ export function presenceRepeatTick() {
   if (state && state.corrupt) {
     // Unknown repeat state: keep automatic sending stopped and
     // replace it with a readable halt for this reception.
-    cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+    presenceRepeatSave_(cache, {
       halted: true, receptionId: reception.id,
-    }), 6 * 60 * 60);
+    });
     return { code: 'repeat_halted' };
   }
   // Repeat state from a previous reception never applies to this one.
   if (state && state.receptionId && state.receptionId !== reception.id) {
-    cache.remove(PRESENCE_REPEAT_KEY);
+    presenceRepeatClear_(cache);
     state = null;
   }
   if (state && state.halted) return { code: 'repeat_halted' };
   if (state && !Number.isFinite(state.lastStartedAt)) {
     // A state without a confirmed start is not a licence to send
     // on top of it; halt until the owner stops and restarts.
-    cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+    presenceRepeatSave_(cache, {
       halted: true, receptionId: reception.id,
-    }), 6 * 60 * 60);
+    });
     return { code: 'repeat_halted' };
   }
   if (state && state.requestId) {
     const result = presenceOwnerResult_(state.requestId);
     if (result.code === 'received') {
-      cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+      presenceRepeatSave_(cache, {
         lastStartedAt: state.lastStartedAt, receptionId: reception.id,
-      }), 6 * 60 * 60);
+      });
     } else if (result.code !== 'waiting') {
       // Unconfirmed outcome: stop repeating instead of sending
       // the next mail on top of an unknown state.
-      cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+      presenceRepeatSave_(cache, {
         lastStartedAt: state.lastStartedAt, halted: true,
         receptionId: reception.id,
-      }), 6 * 60 * 60);
+      });
       return { code: 'repeat_halted' };
     }
   }

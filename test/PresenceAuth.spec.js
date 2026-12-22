@@ -550,6 +550,33 @@ describe('presence_owner_* POST actions', () => {
     })).toEqual({ code: 'unavailable' });
   });
 
+  it('never lets a share token start or upgrade repeat measuring', () => {
+    const { session_token } = exchange();
+    const { share_token } = get({ action: 'issue_share', session_token });
+    global.UrlFetchApp.fetch.mockClear();
+    // Seeded reception-only entry: share repeat ensure/open are
+    // rejected before any state change, and send no mail.
+    expect(post({
+      action: 'presence_reception_ensure', share_token,
+      durationMinutes: 15, repeat: true,
+    })).toEqual({ code: 'repeat_owner_only' });
+    expect(post({
+      action: 'presence_reception_open', share_token,
+      durationMinutes: 15, repeat: true,
+    })).toEqual({ code: 'repeat_owner_only' });
+    expect(JSON.parse(cache.get('trip-location-v1').value))
+      .toEqual({ expires: TIME + 10 * 60 * 1000 });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    // The owner session may start repeat measuring.
+    const opened = post({
+      action: 'presence_reception_ensure', session_token,
+      durationMinutes: 15, repeat: true,
+    });
+    expect(opened.code).toBe('open');
+    expect(opened.repeat).toBe(true);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('dispatches reception status, open and close for session and share tokens', () => {
     const { session_token } = exchange();
     const { share_token } = get({ action: 'issue_share', session_token });
