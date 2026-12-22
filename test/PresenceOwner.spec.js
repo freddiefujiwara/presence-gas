@@ -1203,6 +1203,99 @@ describe('presenceRepeatTick', () => {
       .toBe('repeat_not_started');
   });
 
+  it('halts instead of duplicating a send whose outcome was never recorded', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    const pending = JSON.stringify({
+      lastStartedAt: TIME, pendingSend: true,
+      requestId: REQUEST_ID, receptionId: 'r1',
+    });
+    cache.set('presence-repeat-v1', { value: pending, ttl: 21600 });
+    props.PRESENCE_REPEAT_STATE_V1 = pending;
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(JSON.parse(props.PRESENCE_REPEAT_STATE_V1).halted).toBe(true);
+    // A pending intent in only the durable copy also wins over a
+    // measuring cache copy, and a legacy intent without a
+    // reception id reports halted too.
+    cache.set('presence-repeat-v1', {
+      value: JSON.stringify({ lastStartedAt: TIME, receptionId: 'r1' }),
+      ttl: 21600,
+    });
+    props.PRESENCE_REPEAT_STATE_V1 = pending;
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    cache.set('presence-repeat-v1', {
+      value: JSON.stringify(
+        { lastStartedAt: TIME, pendingSend: true, receptionId: null }),
+      ttl: 21600,
+    });
+    delete props.PRESENCE_REPEAT_STATE_V1;
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+  });
+
+  it('does not duplicate a send started by an overlapping tick', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    const started = JSON.stringify(
+      { lastStartedAt: TIME, requestId: null, receptionId: 'r1' });
+    cache.set('presence-repeat-v1', { value: started, ttl: 21600 });
+    props.PRESENCE_REPEAT_STATE_V1 = started;
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_(draft, true, 'r1'))
+      .toEqual({ code: 'waiting_interval' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('does not send when the send intent cannot be recorded', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    const pending = JSON.stringify({
+      lastStartedAt: TIME, pendingSend: true,
+      requestId: REQUEST_ID, receptionId: 'r1',
+    });
+    cache.set('presence-repeat-v1', { value: pending, ttl: 21600 });
+    props.PRESENCE_REPEAT_STATE_V1 = pending;
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_(draft)).toEqual({ code: 'busy' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps a halt recorded while collecting instead of writing back stale state', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    const id = JSON.parse(cache.get('trip-location-v1').value).id;
+    vi.setSystemTime(TIME + 60 * 1000);
+    expect(device('trip_submit', {
+      requestId: '123e4567-e89b-12d3-a456-426614174001',
+      latitude: 35.1234, longitude: 139.1234,
+      capturedAt: new Date(TIME + 65 * 1000).toISOString(),
+    })).toEqual({ accepted: true });
+    // A halt lands while the tick is collecting/saving the result.
+    global.SpreadsheetApp.flush.mockImplementationOnce(() => {
+      const halted = JSON.stringify(
+        { lastStartedAt: TIME, halted: true, receptionId: id });
+      cache.set('presence-repeat-v1', { value: halted, ttl: 21600 });
+      props.PRESENCE_REPEAT_STATE_V1 = halted;
+    });
+    vi.setSystemTime(TIME + 120 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(JSON.parse(props.PRESENCE_REPEAT_STATE_V1).halted).toBe(true);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when a guarded writeback cannot take the lock', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    cache.set('presence-repeat-v1', {
+      value: JSON.stringify(
+        { lastStartedAt: TIME, halted: true, receptionId: 'old' }),
+      ttl: 21600,
+    });
+    scriptLockOk = false;
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
   it('does not confirm close while a send holds the user lock', () => {
     expect(Code.presenceReception_('open', 15, true).code).toBe('open');
     userLockOk = false;

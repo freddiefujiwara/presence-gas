@@ -1593,6 +1593,10 @@ function presenceRepeatState_(cache) {
   // the other copy's older measuring state.
   if (fromCache.halted) return fromCache;
   if (fromProps.halted) return fromProps;
+  // An unconfirmed send intent likewise wins over a measuring
+  // copy: the mail may already have left.
+  if (fromCache.pendingSend) return fromCache;
+  if (fromProps.pendingSend) return fromProps;
   return (fromProps.lastStartedAt || 0) > (fromCache.lastStartedAt || 0)
     ? fromProps : fromCache;
 }
@@ -1610,20 +1614,54 @@ function presenceRepeatClear_(cache) {
     .deleteProperty(PRESENCE_REPEAT_PROPERTY);
 }
 
+/**
+ * Every repeat-state writeback outside presenceReceptionInner_
+ * (which already holds the script lock) goes through here: the
+ * script lock is taken and reception + repeat state are re-read
+ * under it, and the write only lands when guard still approves.
+ * Overlapping tick / close / reopen processing can therefore
+ * never resurrect a stopped state or overwrite a newer halt
+ * with a stale snapshot read before the lock.
+ */
+function presenceRepeatWriteGuarded_(cache, guard, write) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return false;
+  try {
+    const reception = presenceReceptionState_(cache, Date.now());
+    const current = presenceRepeatState_(cache);
+    if (!guard(reception, current)) return false;
+    write();
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function presenceRepeatSaveGuarded_(cache, state, guard) {
+  return presenceRepeatWriteGuarded_(cache, guard,
+    () => presenceRepeatSave_(cache, state));
+}
+
+function presenceRepeatClearGuarded_(cache, guard) {
+  return presenceRepeatWriteGuarded_(cache, guard,
+    () => presenceRepeatClear_(cache));
+}
+
 function presenceRepeatCode_(cache, reception) {
   if (!reception.repeat) return 'off';
   const state = presenceRepeatState_(cache);
   if (state && state.corrupt) return 'repeat_halted';
   // A halt recorded without a reception id (manual send) still
   // stops the tick, so status must report the halt, not a start.
-  if (state && state.halted && !state.receptionId) return 'repeat_halted';
+  if (state && (state.halted || state.pendingSend) &&
+      !state.receptionId) return 'repeat_halted';
   // State left by another reception (or no state at all) proves no
   // send for this reception yet, however the previous one ended.
   if (!state ||
       (state.receptionId || null) !== reception.id) {
     return 'repeat_not_started';
   }
-  if (state.halted) return 'repeat_halted';
+  if (state.halted || state.pendingSend) return 'repeat_halted';
   // Measuring requires a confirmed send recorded for this
   // reception; consent alone (repeat: true) is not a start.
   return Number.isFinite(state.lastStartedAt)
@@ -1775,13 +1813,42 @@ export function presenceOwnerStart_(approved, fromTick, receptionId) {
       // before sending: a halt recorded after the tick read its
       // state (overlapping processing) must stop this send too.
       const repeatState = presenceRepeatState_(cache);
-      if (repeatState && (repeatState.halted ||
+      if (repeatState && (repeatState.halted || repeatState.pendingSend ||
           (repeatState.receptionId && repeatState.receptionId !== receptionId))) {
         return { code: 'repeat_halted' };
+      }
+      // Overlapping ticks both pass the interval check before
+      // either sends; the user lock serializes them, so recheck
+      // the interval here: a send started moments ago by the
+      // other tick must not be duplicated.
+      if (repeatState && Number.isFinite(repeatState.lastStartedAt) &&
+          Date.now() - repeatState.lastStartedAt <
+            PRESENCE_MEASURE_INTERVAL_MS) {
+        return { code: 'waiting_interval' };
       }
     }
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, TRIP_REQUEST_MS / 1000);
+    const beforeSend = presenceReceptionState_(cache, Date.now());
+    const sendReceptionId = receptionId ||
+      (beforeSend && beforeSend.id) || null;
+    const existingBefore = presenceRepeatState_(cache);
+    const keepHalt = !!(existingBefore && existingBefore.halted && !fromTick);
+    // Record the send intent before the mail leaves. If this
+    // execution dies after sending but before the outcome is
+    // recorded, the pendingSend state halts the tick instead of
+    // letting it send a duplicate. A manual send never overwrites
+    // an existing halt, intent included. If the intent cannot be
+    // recorded under the lock, do not send at all.
+    if (!keepHalt && !presenceRepeatSaveGuarded_(cache, {
+      lastStartedAt: Date.now(), pendingSend: true,
+      requestId: r.requestId, receptionId: sendReceptionId,
+    }, (reception, current) => !!reception &&
+        (reception.id || null) === sendReceptionId &&
+        !(current && (current.halted || current.pendingSend)))) {
+      cache.remove(key);
+      return { code: 'busy' };
+    }
     try {
       presenceOwnerSendWake_(c.p, d.to, 'Presence-Location: ' + r.requestId, d.body);
     } catch (_) {
@@ -1790,23 +1857,33 @@ export function presenceOwnerStart_(approved, fromTick, receptionId) {
       // tick send another one for this reception. Record which
       // reception halted (a manual send has no tick receptionId),
       // so status can report the halt for exactly this reception.
-      const haltedReception = presenceReceptionState_(cache, Date.now());
-      presenceRepeatSave_(cache, {
-        lastStartedAt: Date.now(), halted: true,
-        receptionId: receptionId || (haltedReception && haltedReception.id) || null,
-      });
+      // Guarded: a close/reopen during the send must not have
+      // its fresh state overwritten by this halt. Even when the
+      // guard skips, the pendingSend intent already halts any
+      // tick for the old reception.
+      if (!keepHalt) {
+        presenceRepeatSaveGuarded_(cache, {
+          lastStartedAt: Date.now(), halted: true,
+          receptionId: sendReceptionId,
+        }, (reception) => !!reception &&
+            (reception.id || null) === sendReceptionId);
+      }
       return { code: 'send_unknown' };
     }
-    const current = presenceReceptionState_(cache, Date.now());
-    const existing = presenceRepeatState_(cache);
     // A manual one-shot success must never clear a halt: automatic
     // sending stays stopped until reception is closed and reopened.
-    if (!(existing && existing.halted && !fromTick)) {
-      presenceRepeatSave_(cache, {
+    // Guarded under the script lock with a fresh re-read, so a
+    // stop/halt recorded while the mail was in flight is never
+    // overwritten by this stale success. If the guard skips, the
+    // pendingSend intent remains and halts the tick: no duplicate.
+    if (!keepHalt) {
+      presenceRepeatSaveGuarded_(cache, {
         lastStartedAt: Date.now(),
         requestId: fromTick ? r.requestId : null,
-        receptionId: receptionId || (current && current.id) || null,
-      });
+        receptionId: sendReceptionId,
+      }, (reception, current) => !!reception &&
+          (reception.id || null) === sendReceptionId &&
+          !(current && current.halted));
     }
     return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
   } finally {
@@ -1900,7 +1977,9 @@ export function presenceRepeatTick() {
   const now = Date.now();
   const reception = presenceReceptionState_(cache, now);
   if (!reception) {
-    presenceRepeatClear_(cache);
+    // Guarded: reception may have reopened since the read above;
+    // its fresh state must not be cleared by this stale tick.
+    presenceRepeatClearGuarded_(cache, (current) => !current);
     return { code: 'closed' };
   }
   // Repeat measuring only when the owner explicitly chose it when
@@ -1910,38 +1989,64 @@ export function presenceRepeatTick() {
   if (state && state.corrupt) {
     // Unknown repeat state: keep automatic sending stopped and
     // replace it with a readable halt for this reception.
-    presenceRepeatSave_(cache, {
+    presenceRepeatSaveGuarded_(cache, {
       halted: true, receptionId: reception.id,
-    });
+    }, (current) => !!current && current.id === reception.id);
     return { code: 'repeat_halted' };
   }
   // Repeat state from a previous reception never applies to this one.
   if (state && state.receptionId && state.receptionId !== reception.id) {
-    presenceRepeatClear_(cache);
+    const cleared = presenceRepeatClearGuarded_(cache,
+      (current, repeatState) => !!current &&
+        current.id === reception.id && !!repeatState &&
+        !!repeatState.receptionId &&
+        repeatState.receptionId !== reception.id);
+    if (!cleared) return { code: 'repeat_halted' };
     state = null;
   }
   if (state && state.halted) return { code: 'repeat_halted' };
+  if (state && state.pendingSend) {
+    // A send whose outcome was never recorded (the sending
+    // execution died mid-flight): the mail may have left, so
+    // halt instead of sending a duplicate.
+    presenceRepeatSaveGuarded_(cache, {
+      lastStartedAt: state.lastStartedAt, halted: true,
+      receptionId: reception.id,
+    }, (current) => !!current && current.id === reception.id);
+    return { code: 'repeat_halted' };
+  }
   if (state && !Number.isFinite(state.lastStartedAt)) {
     // A state without a confirmed start is not a licence to send
     // on top of it; halt until the owner stops and restarts.
-    presenceRepeatSave_(cache, {
+    presenceRepeatSaveGuarded_(cache, {
       halted: true, receptionId: reception.id,
-    });
+    }, (current) => !!current && current.id === reception.id);
     return { code: 'repeat_halted' };
   }
   if (state && state.requestId) {
     const result = presenceOwnerResult_(state.requestId);
+    // Both writebacks are guarded: collecting the result takes
+    // time, and a stop/halt/newer send recorded meanwhile must
+    // not be overwritten by this tick's stale snapshot.
+    const stillCurrent = (current, repeatState) => !!current &&
+      current.id === reception.id && !!current.repeat &&
+      !!repeatState && !repeatState.halted &&
+      !repeatState.pendingSend &&
+      repeatState.requestId === state.requestId &&
+      repeatState.lastStartedAt === state.lastStartedAt;
     if (result.code === 'received') {
-      presenceRepeatSave_(cache, {
+      if (!presenceRepeatSaveGuarded_(cache, {
         lastStartedAt: state.lastStartedAt, receptionId: reception.id,
-      });
+      }, stillCurrent)) {
+        return { code: 'repeat_halted' };
+      }
     } else if (result.code !== 'waiting') {
       // Unconfirmed outcome: stop repeating instead of sending
       // the next mail on top of an unknown state.
-      presenceRepeatSave_(cache, {
+      presenceRepeatSaveGuarded_(cache, {
         lastStartedAt: state.lastStartedAt, halted: true,
         receptionId: reception.id,
-      });
+      }, stillCurrent);
       return { code: 'repeat_halted' };
     }
   }
