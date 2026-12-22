@@ -1463,6 +1463,8 @@ const PRESENCE_OWNER_ACTIONS = [
   'presence_owner_result',
 ];
 const PRESENCE_RECEPTION_DURATIONS = [15, 30, 60, 120, 240];
+const PRESENCE_REPEAT_KEY = 'presence-repeat-v1';
+const PRESENCE_MEASURE_INTERVAL_MS = 3 * 60 * 1000;
 
 function handlePresenceOwnerAction_(body) {
   const authorized =
@@ -1619,7 +1621,7 @@ export function presenceOwnerDraft_() {
   };
 }
 
-export function presenceOwnerStart_(approved) {
+export function presenceOwnerStart_(approved, fromTick) {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   const lock = LockService.getUserLock();
@@ -1650,6 +1652,10 @@ export function presenceOwnerStart_(approved) {
       cache.remove(key);
       return { code: 'send_unknown' };
     }
+    cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+      lastStartedAt: Date.now(),
+      requestId: fromTick ? r.requestId : null,
+    }), 6 * 60 * 60);
     return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
   } finally {
     lock.releaseLock();
@@ -1722,6 +1728,46 @@ export function presenceOwnerResult_(id) {
     return { code: 'save_failed' };
   }
   return { code: 'received', latitude: latitude, longitude: longitude, capturedAt: p.capturedAt };
+}
+
+
+/**
+ * Entry point for a manually installed every-minute time trigger.
+ * While reception is open, start a measurement every 3 minutes and
+ * collect/save the previous result, so measuring continues with no
+ * page open. Reception closed (or disabled) does nothing. The
+ * trigger itself is installed once in the Apps Script editor; no
+ * extra OAuth scope is needed for a manual trigger.
+ */
+export function presenceRepeatTick() {
+  const c = presenceOwnerConfig_();
+  if (!c || c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') {
+    return { code: 'unavailable' };
+  }
+  const cache = CacheService.getScriptCache();
+  const now = Date.now();
+  const reception = presenceReceptionState_(cache, now);
+  if (!reception) {
+    cache.remove(PRESENCE_REPEAT_KEY);
+    return { code: 'closed' };
+  }
+  const raw = cache.get(PRESENCE_REPEAT_KEY);
+  const state = raw ? JSON.parse(raw) : null;
+  if (state && state.requestId) {
+    const result = presenceOwnerResult_(state.requestId);
+    if (result.code !== 'waiting') {
+      cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+        lastStartedAt: state.lastStartedAt,
+      }), 6 * 60 * 60);
+    }
+  }
+  const lastStartedAt = state ? state.lastStartedAt : 0;
+  if (now - lastStartedAt < PRESENCE_MEASURE_INTERVAL_MS) {
+    return { code: 'waiting_interval' };
+  }
+  const draft = presenceOwnerDraft_();
+  if (!draft.to) return draft;
+  return presenceOwnerStart_(draft, true);
 }
 
 export function presenceOwnerSave_(props, capturedAt, latitude, longitude) {

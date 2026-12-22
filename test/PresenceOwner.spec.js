@@ -891,3 +891,51 @@ describe('presenceOwnerSave_', () => {
     expect(sheet.rows).toEqual([EVENTS_HEADER]);
   });
 });
+
+describe('presenceRepeatTick', () => {
+  it('does nothing when reception is closed or disabled', () => {
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'closed' });
+    seedReception();
+    props.PRESENCE_OWNER_ENABLED = '0';
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'unavailable' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('starts at once when open, then every 3 minutes, collecting results', () => {
+    expect(Code.presenceReception_('open', 15).code).toBe('open');
+    expect(Code.presenceRepeatTick().code).toBe('waiting');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    // Inside the interval: no new request.
+    vi.setSystemTime(TIME + 60 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'waiting_interval' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    // Device submits; next tick collects and saves it.
+    expect(device('trip_submit', {
+      requestId: REQUEST_ID, latitude: 35.1234, longitude: 139.1234,
+      capturedAt: new Date(TIME + 65 * 1000).toISOString(),
+    })).toEqual({ accepted: true });
+    vi.setSystemTime(TIME + 120 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'waiting_interval' });
+    expect(sheet.rows.length).toBe(2); // header + collected location
+    // At 3 minutes the next measurement starts.
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick().code).toBe('waiting');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('fails closed when the wake-mail route breaks mid-reception', () => {
+    expect(Code.presenceReception_('open', 15).code).toBe('open');
+    props.GMAIL_GAS_TOKEN = 'short';
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'unavailable' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('respects a manual measurement start for the interval', () => {
+    expect(Code.presenceReception_('open', 30).code).toBe('open');
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_(draft).code).toBe('waiting');
+    vi.setSystemTime(TIME + 120 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'waiting_interval' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+});
