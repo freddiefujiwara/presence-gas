@@ -218,7 +218,7 @@ describe('presenceReception_', () => {
     cache.set('trip-result-v1', { value: '{}', ttl: 90 });
     expect(Code.presenceReception_('open', 15)).toEqual(openShape(15));
     expect(JSON.parse(cache.get('trip-location-v1').value))
-      .toEqual({ expires: TIME + 15 * 60 * 1000 });
+      .toEqual({ expires: TIME + 15 * 60 * 1000, repeat: false });
     expect(cache.get('trip-location-v1').ttl).toBe(900);
     // Any unread result from before is dropped.
     expect(cache.has('trip-result-v1')).toBe(false);
@@ -227,7 +227,7 @@ describe('presenceReception_', () => {
 
     expect(Code.presenceReception_('open', 120)).toEqual(openShape(120));
     expect(JSON.parse(cache.get('trip-location-v1').value))
-      .toEqual({ expires: TIME + 120 * 60 * 1000 });
+      .toEqual({ expires: TIME + 120 * 60 * 1000, repeat: false });
     expect(cache.get('trip-location-v1').ttl).toBe(7200);
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
@@ -267,7 +267,7 @@ describe('presenceReception_', () => {
       remainingSec: 7200,
     });
     expect(JSON.parse(cache.get('trip-location-v1').value))
-      .toEqual({ expires: TIME + 121 * 60 * 1000 });
+      .toEqual({ expires: TIME + 121 * 60 * 1000, repeat: false });
     expect(device('trip_check', { requestId: REQUEST_ID }))
       .toEqual({ error: 'No valid request.' });
   });
@@ -278,7 +278,7 @@ describe('presenceReception_', () => {
       expect(Code.presenceReception_('open', duration))
         .toEqual({ code: 'invalid_duration' });
       expect(JSON.parse(cache.get('trip-location-v1').value))
-        .toEqual({ expires: TIME + 15 * 60 * 1000 });
+        .toEqual({ expires: TIME + 15 * 60 * 1000, repeat: false });
     }
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
@@ -902,7 +902,7 @@ describe('presenceRepeatTick', () => {
   });
 
   it('starts at once when open, then every 3 minutes, collecting results', () => {
-    expect(Code.presenceReception_('open', 15).code).toBe('open');
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
     expect(Code.presenceRepeatTick().code).toBe('waiting');
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
     // Inside the interval: no new request.
@@ -923,15 +923,24 @@ describe('presenceRepeatTick', () => {
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
   });
 
-  it('fails closed when the wake-mail route breaks mid-reception', () => {
+  it('never sends for reception-only (repeat not chosen)', () => {
     expect(Code.presenceReception_('open', 15).code).toBe('open');
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_off' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    // Ensuring with repeat upgrades the same reception.
+    expect(Code.presenceReception_('ensure', 15, true).code).toBe('open');
+    expect(Code.presenceRepeatTick().code).toBe('waiting');
+  });
+
+  it('fails closed when the wake-mail route breaks mid-reception', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
     props.GMAIL_GAS_TOKEN = 'short';
     expect(Code.presenceRepeatTick()).toEqual({ code: 'unavailable' });
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('respects a manual measurement start for the interval', () => {
-    expect(Code.presenceReception_('open', 30).code).toBe('open');
+    expect(Code.presenceReception_('open', 30, true).code).toBe('open');
     const draft = Code.presenceOwnerDraft_();
     expect(Code.presenceOwnerStart_(draft).code).toBe('waiting');
     vi.setSystemTime(TIME + 120 * 1000);

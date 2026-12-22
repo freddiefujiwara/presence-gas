@@ -1476,7 +1476,8 @@ function handlePresenceOwnerAction_(body) {
   if (body.action.startsWith('presence_reception_')) {
     return presenceReception_(
       body.action.slice('presence_reception_'.length),
-      body.durationMinutes
+      body.durationMinutes,
+      body.repeat === true
     );
   }
   if (body.action === 'presence_owner_draft') {
@@ -1564,7 +1565,7 @@ function presenceReceptionOpenResult_(expires, now) {
  * the trip flow uses, so they cannot interleave with a device
  * trip_request / trip_submit.
  */
-export function presenceReception_(action, durationMinutes) {
+export function presenceReception_(action, durationMinutes, repeat) {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
@@ -1581,11 +1582,19 @@ export function presenceReception_(action, durationMinutes) {
     if (opens) {
       if (action === 'ensure') {
         const existing = presenceReceptionState_(cache, now);
-        if (existing) return presenceReceptionOpenResult_(existing.expires, now);
+        if (existing) {
+          if (repeat && !existing.repeat) {
+            existing.repeat = true;
+            cache.put(TRIP_KEY, JSON.stringify(existing),
+              Math.ceil((existing.expires - now) / 1000));
+          }
+          return presenceReceptionOpenResult_(existing.expires, now);
+        }
       }
       const expires = now + durationMinutes * 60 * 1000;
       cache.remove(TRIP_RESULT_KEY);
-      cache.put(TRIP_KEY, JSON.stringify({ expires }), durationMinutes * 60);
+      cache.put(TRIP_KEY, JSON.stringify({ expires, repeat: repeat === true }),
+        durationMinutes * 60);
       return presenceReceptionOpenResult_(expires, now);
     }
     if (action === 'close') {
@@ -1751,6 +1760,9 @@ export function presenceRepeatTick() {
     cache.remove(PRESENCE_REPEAT_KEY);
     return { code: 'closed' };
   }
+  // Repeat measuring only when the owner explicitly chose it when
+  // opening reception; "reception only" never sends mail by itself.
+  if (!reception.repeat) return { code: 'repeat_off' };
   const raw = cache.get(PRESENCE_REPEAT_KEY);
   const state = raw ? JSON.parse(raw) : null;
   if (state && state.requestId) {
