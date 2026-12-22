@@ -1325,6 +1325,31 @@ describe('presenceRepeatTick', () => {
     expect(JSON.parse(cache.get('trip-location-v1').value).id).toBe('r1');
   });
 
+  it('device start/stop serialize with sends and clear repeat state', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    const halted = JSON.stringify(
+      { lastStartedAt: TIME, halted: true, receptionId: 'r1' });
+    cache.set('presence-repeat-v1', { value: halted, ttl: 21600 });
+    props.PRESENCE_REPEAT_STATE_V1 = halted;
+    userLockOk = false;
+    expect(device('trip_stop')).toEqual({ error: 'Busy.' });
+    expect(device('trip_start')).toEqual({ error: 'Busy.' });
+    expect(JSON.parse(cache.get('trip-location-v1').value).id).toBe('r1');
+    userLockOk = true;
+    scriptLockOk = false;
+    expect(device('trip_stop')).toEqual({ error: 'Busy.' });
+    scriptLockOk = true;
+    expect(device('trip_stop')).toEqual({ active: false });
+    expect(cache.has('presence-repeat-v1')).toBe(false);
+    expect(props.PRESENCE_REPEAT_STATE_V1).toBeUndefined();
+    cache.set('presence-repeat-v1', { value: halted, ttl: 21600 });
+    props.PRESENCE_REPEAT_STATE_V1 = halted;
+    expect(device('trip_start').active).toBe(true);
+    expect(cache.has('presence-repeat-v1')).toBe(false);
+    expect(props.PRESENCE_REPEAT_STATE_V1).toBeUndefined();
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_off' });
+  });
+
   it('does not confirm close while a send holds the user lock', () => {
     expect(Code.presenceReception_('open', 15, true).code).toBe('open');
     userLockOk = false;

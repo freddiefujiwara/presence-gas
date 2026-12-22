@@ -239,19 +239,34 @@ function handleTripLocation(body) {
     return unauthorized;
   }
 
+  // Device-side reception start/stop serialize with in-flight
+  // wake-mail sends on the same user lock as the web reception
+  // controls, so an old reception's mail never lands after the
+  // device switched or stopped reception. Both also clear the
+  // repeat state: a device reception never inherits it.
+  let userLock = null;
+  if (action === 'trip_start' || action === 'trip_stop') {
+    userLock = LockService.getUserLock();
+    if (!userLock.tryLock(30000)) return { error: 'Busy.' };
+  }
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(2000)) return { error: 'Busy.' };
+  if (!lock.tryLock(2000)) {
+    if (userLock) userLock.releaseLock();
+    return { error: 'Busy.' };
+  }
   try {
     const now = Date.now();
     const cache = CacheService.getScriptCache();
     if (action === 'trip_stop') {
       cache.remove(TRIP_KEY);
       cache.remove(TRIP_RESULT_KEY);
+      presenceRepeatClear_(cache);
       return { active: false };
     }
     if (action === 'trip_start') {
       const expires = now + TRIP_SECONDS * 1000;
       cache.remove(TRIP_RESULT_KEY);
+      presenceRepeatClear_(cache);
       cache.put(TRIP_KEY, JSON.stringify({ expires }), TRIP_SECONDS);
       return { active: true, expiresAt: new Date(expires).toISOString() };
     }
@@ -309,6 +324,7 @@ function handleTripLocation(body) {
     return { accepted: true };
   } finally {
     lock.releaseLock();
+    if (userLock) userLock.releaseLock();
   }
 }
 
