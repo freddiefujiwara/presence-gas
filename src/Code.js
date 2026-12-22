@@ -239,19 +239,34 @@ function handleTripLocation(body) {
     return unauthorized;
   }
 
+  // Device-side reception start/stop serialize with in-flight
+  // wake-mail sends on the same user lock as the web reception
+  // controls, so an old reception's mail never lands after the
+  // device switched or stopped reception. Both also clear the
+  // repeat state: a device reception never inherits it.
+  let userLock = null;
+  if (action === 'trip_start' || action === 'trip_stop') {
+    userLock = LockService.getUserLock();
+    if (!userLock.tryLock(30000)) return { error: 'Busy.' };
+  }
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(2000)) return { error: 'Busy.' };
+  if (!lock.tryLock(2000)) {
+    if (userLock) userLock.releaseLock();
+    return { error: 'Busy.' };
+  }
   try {
     const now = Date.now();
     const cache = CacheService.getScriptCache();
     if (action === 'trip_stop') {
       cache.remove(TRIP_KEY);
       cache.remove(TRIP_RESULT_KEY);
+      presenceRepeatClear_(cache);
       return { active: false };
     }
     if (action === 'trip_start') {
       const expires = now + TRIP_SECONDS * 1000;
       cache.remove(TRIP_RESULT_KEY);
+      presenceRepeatClear_(cache);
       cache.put(TRIP_KEY, JSON.stringify({ expires }), TRIP_SECONDS);
       return { active: true, expiresAt: new Date(expires).toISOString() };
     }
@@ -309,6 +324,7 @@ function handleTripLocation(body) {
     return { accepted: true };
   } finally {
     lock.releaseLock();
+    if (userLock) userLock.releaseLock();
   }
 }
 
@@ -1435,7 +1451,8 @@ function exchangeSession_(idToken) {
 // - The reception must be open before a draft can be produced or a
 //   request started. The owner opens it from /presence for 15
 //   minutes (the default) or 2 hours (while out) with
-//   presence_reception_open, watches the remaining time with
+//   presence_reception_open (15/30/60 minutes or 2/4 hours),
+//   watches the remaining time with
 //   presence_reception_status, and can stop it at once with
 //   presence_reception_close. Opening the reception by itself
 //   fetches no location and sends no mail; each explicit owner
@@ -1461,19 +1478,32 @@ const PRESENCE_OWNER_ACTIONS = [
   'presence_owner_start',
   'presence_owner_result',
 ];
-const PRESENCE_RECEPTION_DURATIONS = [15, 120];
+const PRESENCE_RECEPTION_DURATIONS = [15, 30, 60, 120, 240];
+const PRESENCE_REPEAT_KEY = 'presence-repeat-v1';
+// Durable copy of the repeat state: CacheService entries can be
+// evicted at any time, and a halted state that only lived in the
+// cache would let automatic sending resume after eviction.
+const PRESENCE_REPEAT_PROPERTY = 'PRESENCE_REPEAT_STATE_V1';
+const PRESENCE_MEASURE_INTERVAL_MS = 3 * 60 * 1000;
 
 function handlePresenceOwnerAction_(body) {
-  const authorized =
-    (body.session_token && validateOwnerToken_(body.session_token)) ||
-    (body.share_token && validateShareToken_(body.share_token));
-  if (!authorized) {
+  const owner = body.session_token && validateOwnerToken_(body.session_token);
+  const share = !owner && body.share_token && validateShareToken_(body.share_token);
+  if (!owner && !share) {
     return { status: 401, error: 'unauthorized' };
+  }
+  // Repeat measuring is the owner's own operation: a share
+  // (magic-link) session may open reception and request one
+  // location, but may never start or upgrade to 3-minute repeat
+  // measuring. Checked before any state changes.
+  if (body.repeat === true && !owner) {
+    return { code: 'repeat_owner_only' };
   }
   if (body.action.startsWith('presence_reception_')) {
     return presenceReception_(
       body.action.slice('presence_reception_'.length),
-      body.durationMinutes
+      body.durationMinutes,
+      body.repeat === true
     );
   }
   if (body.action === 'presence_owner_draft') {
@@ -1539,19 +1569,125 @@ function presenceReceptionState_(cache, now) {
   return state;
 }
 
-function presenceReceptionOpenResult_(expires, now) {
+function presenceReceptionOpenResult_(expires, now, repeat, repeatCode) {
   return {
     code: 'open',
     active: true,
     expiresAt: new Date(expires).toISOString(),
     remainingSec: Math.ceil((expires - now) / 1000),
+    repeat: repeat === true,
+    // Opening reception alone confirms no measurement: only a tick
+    // result (waiting / waiting_interval) or a status backed by a
+    // confirmed send for this reception may read as measuring.
+    repeatCode: repeatCode || (repeat ? 'repeat_not_started' : 'off'),
   };
+}
+
+/**
+ * The repeat state, or a halted sentinel when the stored value is
+ * unreadable. An unknown state must never be treated as "no state
+ * yet" and sent on top of: automatic sending stays stopped until
+ * the owner stops and restarts reception.
+ */
+function presenceRepeatParse_(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return { halted: true, corrupt: true };
+  }
+}
+
+function presenceRepeatState_(cache) {
+  const fromCache = presenceRepeatParse_(cache.get(PRESENCE_REPEAT_KEY));
+  const fromProps = presenceRepeatParse_(
+    PropertiesService.getScriptProperties().getProperty(PRESENCE_REPEAT_PROPERTY));
+  if (!fromCache) return fromProps;
+  if (!fromProps) return fromCache;
+  // Either copy reporting a halt (or being unreadable) wins: a
+  // halt must survive cache eviction and never be overridden by
+  // the other copy's older measuring state.
+  if (fromCache.halted) return fromCache;
+  if (fromProps.halted) return fromProps;
+  // An unconfirmed send intent likewise wins over a measuring
+  // copy: the mail may already have left.
+  if (fromCache.pendingSend) return fromCache;
+  if (fromProps.pendingSend) return fromProps;
+  return (fromProps.lastStartedAt || 0) > (fromCache.lastStartedAt || 0)
+    ? fromProps : fromCache;
+}
+
+function presenceRepeatSave_(cache, state) {
+  const raw = JSON.stringify(state);
+  cache.put(PRESENCE_REPEAT_KEY, raw, 6 * 60 * 60);
+  PropertiesService.getScriptProperties()
+    .setProperty(PRESENCE_REPEAT_PROPERTY, raw);
+}
+
+function presenceRepeatClear_(cache) {
+  cache.remove(PRESENCE_REPEAT_KEY);
+  PropertiesService.getScriptProperties()
+    .deleteProperty(PRESENCE_REPEAT_PROPERTY);
+}
+
+/**
+ * Every repeat-state writeback outside presenceReceptionInner_
+ * (which already holds the script lock) goes through here: the
+ * script lock is taken and reception + repeat state are re-read
+ * under it, and the write only lands when guard still approves.
+ * Overlapping tick / close / reopen processing can therefore
+ * never resurrect a stopped state or overwrite a newer halt
+ * with a stale snapshot read before the lock.
+ */
+function presenceRepeatWriteGuarded_(cache, guard, write) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return false;
+  try {
+    const reception = presenceReceptionState_(cache, Date.now());
+    const current = presenceRepeatState_(cache);
+    if (!guard(reception, current)) return false;
+    write();
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function presenceRepeatSaveGuarded_(cache, state, guard) {
+  return presenceRepeatWriteGuarded_(cache, guard,
+    () => presenceRepeatSave_(cache, state));
+}
+
+function presenceRepeatClearGuarded_(cache, guard) {
+  return presenceRepeatWriteGuarded_(cache, guard,
+    () => presenceRepeatClear_(cache));
+}
+
+function presenceRepeatCode_(cache, reception) {
+  if (!reception.repeat) return 'off';
+  const state = presenceRepeatState_(cache);
+  if (state && state.corrupt) return 'repeat_halted';
+  // A halt recorded without a reception id (manual send) still
+  // stops the tick, so status must report the halt, not a start.
+  if (state && (state.halted || state.pendingSend) &&
+      !state.receptionId) return 'repeat_halted';
+  // State left by another reception (or no state at all) proves no
+  // send for this reception yet, however the previous one ended.
+  if (!state ||
+      (state.receptionId || null) !== reception.id) {
+    return 'repeat_not_started';
+  }
+  if (state.halted || state.pendingSend) return 'repeat_halted';
+  // Measuring requires a confirmed send recorded for this
+  // reception; consent alone (repeat: true) is not a start.
+  return Number.isFinite(state.lastStartedAt)
+    ? 'measuring' : 'repeat_not_started';
 }
 
 /**
  * presence_reception_status / _open / _ensure / _close. The reception is the
  * shared TRIP_KEY entry: open replaces it with {expires} for the
- * chosen duration (15 or 120 minutes only); ensure preserves an
+ * chosen duration (15/30/60/120/240 minutes only); ensure preserves an
  * already-open entry. Opening a new reception drops any unread
  * result, close erases it and any unread result at once, and
  * status reports the remaining time (an expired entry is erased
@@ -1561,7 +1697,7 @@ function presenceReceptionOpenResult_(expires, now) {
  * the trip flow uses, so they cannot interleave with a device
  * trip_request / trip_submit.
  */
-export function presenceReception_(action, durationMinutes) {
+function presenceReceptionInner_(action, durationMinutes, repeat) {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
@@ -1572,30 +1708,73 @@ export function presenceReception_(action, durationMinutes) {
   }
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(2000)) return { code: 'busy' };
+  let result;
   try {
     const now = Date.now();
     const cache = CacheService.getScriptCache();
     if (opens) {
       if (action === 'ensure') {
         const existing = presenceReceptionState_(cache, now);
-        if (existing) return presenceReceptionOpenResult_(existing.expires, now);
+        if (existing) {
+          let changed = false;
+          if (!existing.id) { existing.id = Utilities.getUuid(); changed = true; }
+          if (repeat && !existing.repeat) { existing.repeat = true; changed = true; }
+          if (changed) {
+            cache.put(TRIP_KEY, JSON.stringify(existing),
+              Math.ceil((existing.expires - now) / 1000));
+          }
+          return presenceReceptionOpenResult_(existing.expires, now, existing.repeat, presenceRepeatCode_(cache, existing));
+        }
       }
       const expires = now + durationMinutes * 60 * 1000;
       cache.remove(TRIP_RESULT_KEY);
-      cache.put(TRIP_KEY, JSON.stringify({ expires }), durationMinutes * 60);
-      return presenceReceptionOpenResult_(expires, now);
+      presenceRepeatClear_(cache);
+      cache.put(TRIP_KEY, JSON.stringify({ expires, repeat: repeat === true, id: Utilities.getUuid() }),
+        durationMinutes * 60);
+      return presenceReceptionOpenResult_(expires, now, repeat);
     }
     if (action === 'close') {
       cache.remove(TRIP_KEY);
       cache.remove(TRIP_RESULT_KEY);
+      presenceRepeatClear_(cache);
       return { code: 'closed', active: false, remainingSec: 0 };
     }
     const state = presenceReceptionState_(cache, now);
     if (!state) return { code: 'closed', active: false, remainingSec: 0 };
-    return presenceReceptionOpenResult_(state.expires, now);
+    return presenceReceptionOpenResult_(state.expires, now, state.repeat, presenceRepeatCode_(cache, state));
   } finally {
     lock.releaseLock();
   }
+}
+
+export function presenceReception_(action, durationMinutes, repeat) {
+  // Serialize close and reception switching (open/ensure) with
+  // any in-flight wake-mail send (which holds the user lock):
+  // the response is only returned after that send has finished,
+  // so no mail for the old reception is sent after a confirmed
+  // stop or after the reception has been switched.
+  let result;
+  if (action === 'close' || action === 'open' || action === 'ensure') {
+    const userLock = LockService.getUserLock();
+    if (!userLock.tryLock(30000)) return { code: 'busy', active: true };
+    try {
+      result = presenceReceptionInner_(action, durationMinutes, repeat);
+    } finally {
+      userLock.releaseLock();
+    }
+  } else {
+    result = presenceReceptionInner_(action, durationMinutes, repeat);
+  }
+  // The first automatic measurement is sent by GAS too, never by
+  // the browser, so the two cannot duplicate it. The tick itself
+  // re-checks consent and the 3-minute interval, so an already
+  // running repeat is not sent twice.
+  if (repeat && result && result.code === 'open' &&
+      (action === 'open' || action === 'ensure')) {
+    const tick = presenceRepeatTick();
+    result.repeatCode = tick.code;
+  }
+  return result;
 }
 
 export function presenceOwnerDraft_() {
@@ -1618,7 +1797,7 @@ export function presenceOwnerDraft_() {
   };
 }
 
-export function presenceOwnerStart_(approved) {
+export function presenceOwnerStart_(approved, fromTick, receptionId) {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   const lock = LockService.getUserLock();
@@ -1641,13 +1820,90 @@ export function presenceOwnerStart_(approved) {
     // coarse location until it expires or is closed. A duplicate
     // request while one is pending maps to busy above.
     const cache = CacheService.getScriptCache();
+    // Immediately before sending, confirm the same reception is
+    // still open and still consented to repeating. A close/reopen
+    // (even as reception-only) since the tick read its state must
+    // not receive this mail.
+    if (fromTick) {
+      const current = presenceReceptionState_(cache, Date.now());
+      if (!current || !current.repeat || current.id !== receptionId) {
+        return { code: 'repeat_off' };
+      }
+      // Recheck the halt state under the same lock, immediately
+      // before sending: a halt recorded after the tick read its
+      // state (overlapping processing) must stop this send too.
+      const repeatState = presenceRepeatState_(cache);
+      if (repeatState && (repeatState.halted || repeatState.pendingSend ||
+          (repeatState.receptionId && repeatState.receptionId !== receptionId))) {
+        return { code: 'repeat_halted' };
+      }
+      // Overlapping ticks both pass the interval check before
+      // either sends; the user lock serializes them, so recheck
+      // the interval here: a send started moments ago by the
+      // other tick must not be duplicated.
+      if (repeatState && Number.isFinite(repeatState.lastStartedAt) &&
+          Date.now() - repeatState.lastStartedAt <
+            PRESENCE_MEASURE_INTERVAL_MS) {
+        return { code: 'waiting_interval' };
+      }
+    }
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, TRIP_REQUEST_MS / 1000);
+    const beforeSend = presenceReceptionState_(cache, Date.now());
+    const sendReceptionId = receptionId ||
+      (beforeSend && beforeSend.id) || null;
+    const existingBefore = presenceRepeatState_(cache);
+    const keepHalt = !!(existingBefore && existingBefore.halted && !fromTick);
+    // Record the send intent before the mail leaves. If this
+    // execution dies after sending but before the outcome is
+    // recorded, the pendingSend state halts the tick instead of
+    // letting it send a duplicate. A manual send never overwrites
+    // an existing halt, intent included. If the intent cannot be
+    // recorded under the lock, do not send at all.
+    if (!keepHalt && !presenceRepeatSaveGuarded_(cache, {
+      lastStartedAt: Date.now(), pendingSend: true,
+      requestId: r.requestId, receptionId: sendReceptionId,
+    }, (reception, current) => !!reception &&
+        (reception.id || null) === sendReceptionId &&
+        !(current && (current.halted || current.pendingSend)))) {
+      cache.remove(key);
+      return { code: 'busy' };
+    }
     try {
       presenceOwnerSendWake_(c.p, d.to, 'Presence-Location: ' + r.requestId, d.body);
     } catch (_) {
       cache.remove(key);
+      // The mail may or may not have left: never let the repeat
+      // tick send another one for this reception. Record which
+      // reception halted (a manual send has no tick receptionId),
+      // so status can report the halt for exactly this reception.
+      // Guarded: a close/reopen during the send must not have
+      // its fresh state overwritten by this halt. Even when the
+      // guard skips, the pendingSend intent already halts any
+      // tick for the old reception.
+      if (!keepHalt) {
+        presenceRepeatSaveGuarded_(cache, {
+          lastStartedAt: Date.now(), halted: true,
+          receptionId: sendReceptionId,
+        }, (reception) => !!reception &&
+            (reception.id || null) === sendReceptionId);
+      }
       return { code: 'send_unknown' };
+    }
+    // A manual one-shot success must never clear a halt: automatic
+    // sending stays stopped until reception is closed and reopened.
+    // Guarded under the script lock with a fresh re-read, so a
+    // stop/halt recorded while the mail was in flight is never
+    // overwritten by this stale success. If the guard skips, the
+    // pendingSend intent remains and halts the tick: no duplicate.
+    if (!keepHalt) {
+      presenceRepeatSaveGuarded_(cache, {
+        lastStartedAt: Date.now(),
+        requestId: fromTick ? r.requestId : null,
+        receptionId: sendReceptionId,
+      }, (reception, current) => !!reception &&
+          (reception.id || null) === sendReceptionId &&
+          !(current && current.halted));
     }
     return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
   } finally {
@@ -1721,6 +1977,106 @@ export function presenceOwnerResult_(id) {
     return { code: 'save_failed' };
   }
   return { code: 'received', latitude: latitude, longitude: longitude, capturedAt: p.capturedAt };
+}
+
+
+/**
+ * Entry point for a manually installed every-minute time trigger.
+ * While reception is open, start a measurement every 3 minutes and
+ * collect/save the previous result, so measuring continues with no
+ * page open. Reception closed (or disabled) does nothing. The
+ * trigger itself is installed once in the Apps Script editor; no
+ * extra OAuth scope is needed for a manual trigger.
+ */
+export function presenceRepeatTick() {
+  const c = presenceOwnerConfig_();
+  if (!c || c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') {
+    return { code: 'unavailable' };
+  }
+  const cache = CacheService.getScriptCache();
+  const now = Date.now();
+  const reception = presenceReceptionState_(cache, now);
+  if (!reception) {
+    // Guarded: reception may have reopened since the read above;
+    // its fresh state must not be cleared by this stale tick.
+    presenceRepeatClearGuarded_(cache, (current) => !current);
+    return { code: 'closed' };
+  }
+  // Repeat measuring only when the owner explicitly chose it when
+  // opening reception; "reception only" never sends mail by itself.
+  if (!reception.repeat) return { code: 'repeat_off' };
+  let state = presenceRepeatState_(cache);
+  if (state && state.corrupt) {
+    // Unknown repeat state: keep automatic sending stopped and
+    // replace it with a readable halt for this reception.
+    presenceRepeatSaveGuarded_(cache, {
+      halted: true, receptionId: reception.id,
+    }, (current) => !!current && current.id === reception.id);
+    return { code: 'repeat_halted' };
+  }
+  // Repeat state from a previous reception never applies to this one.
+  if (state && state.receptionId && state.receptionId !== reception.id) {
+    const cleared = presenceRepeatClearGuarded_(cache,
+      (current, repeatState) => !!current &&
+        current.id === reception.id && !!repeatState &&
+        !!repeatState.receptionId &&
+        repeatState.receptionId !== reception.id);
+    if (!cleared) return { code: 'repeat_halted' };
+    state = null;
+  }
+  if (state && state.halted) return { code: 'repeat_halted' };
+  if (state && state.pendingSend) {
+    // A send whose outcome was never recorded (the sending
+    // execution died mid-flight): the mail may have left, so
+    // halt instead of sending a duplicate.
+    presenceRepeatSaveGuarded_(cache, {
+      lastStartedAt: state.lastStartedAt, halted: true,
+      receptionId: reception.id,
+    }, (current) => !!current && current.id === reception.id);
+    return { code: 'repeat_halted' };
+  }
+  if (state && !Number.isFinite(state.lastStartedAt)) {
+    // A state without a confirmed start is not a licence to send
+    // on top of it; halt until the owner stops and restarts.
+    presenceRepeatSaveGuarded_(cache, {
+      halted: true, receptionId: reception.id,
+    }, (current) => !!current && current.id === reception.id);
+    return { code: 'repeat_halted' };
+  }
+  if (state && state.requestId) {
+    const result = presenceOwnerResult_(state.requestId);
+    // Both writebacks are guarded: collecting the result takes
+    // time, and a stop/halt/newer send recorded meanwhile must
+    // not be overwritten by this tick's stale snapshot.
+    const stillCurrent = (current, repeatState) => !!current &&
+      current.id === reception.id && !!current.repeat &&
+      !!repeatState && !repeatState.halted &&
+      !repeatState.pendingSend &&
+      repeatState.requestId === state.requestId &&
+      repeatState.lastStartedAt === state.lastStartedAt;
+    if (result.code === 'received') {
+      if (!presenceRepeatSaveGuarded_(cache, {
+        lastStartedAt: state.lastStartedAt, receptionId: reception.id,
+      }, stillCurrent)) {
+        return { code: 'repeat_halted' };
+      }
+    } else if (result.code !== 'waiting') {
+      // Unconfirmed outcome: stop repeating instead of sending
+      // the next mail on top of an unknown state.
+      presenceRepeatSaveGuarded_(cache, {
+        lastStartedAt: state.lastStartedAt, halted: true,
+        receptionId: reception.id,
+      }, stillCurrent);
+      return { code: 'repeat_halted' };
+    }
+  }
+  const lastStartedAt = state ? state.lastStartedAt : 0;
+  if (now - lastStartedAt < PRESENCE_MEASURE_INTERVAL_MS) {
+    return { code: 'waiting_interval' };
+  }
+  const draft = presenceOwnerDraft_();
+  if (!draft.to) return draft;
+  return presenceOwnerStart_(draft, true, reception.id);
 }
 
 export function presenceOwnerSave_(props, capturedAt, latitude, longitude) {

@@ -19,7 +19,7 @@ beforeEach(() => {
   lock = { tryLock: vi.fn(() => true), releaseLock: vi.fn() };
   vi.useFakeTimers();
   vi.setSystemTime(time);
-  vi.stubGlobal('PropertiesService', { getScriptProperties: () => ({ getProperty: (key) => props[key] }) });
+  vi.stubGlobal('PropertiesService', { getScriptProperties: () => ({ getProperty: (key) => props[key], setProperty: (key, value) => { props[key] = value; }, deleteProperty: (key) => { delete props[key]; } }) });
   vi.stubGlobal('ContentService', {
     createTextOutput: (text) => ({ text, setMimeType() {} }),
     MimeType: { JSON: 'application/json' },
@@ -29,7 +29,7 @@ beforeEach(() => {
     put: (key, value, ttl) => cache.set(key, { value, ttl }),
     remove: (key) => cache.delete(key),
   }) });
-  vi.stubGlobal('LockService', { getScriptLock: () => lock });
+  vi.stubGlobal('LockService', { getScriptLock: () => lock, getUserLock: () => lock });
   vi.stubGlobal('Utilities', { getUuid: () => 'fictional-id-' + ++nextId });
 });
 
