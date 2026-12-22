@@ -1565,7 +1565,7 @@ function presenceReceptionOpenResult_(expires, now) {
  * the trip flow uses, so they cannot interleave with a device
  * trip_request / trip_submit.
  */
-export function presenceReception_(action, durationMinutes, repeat) {
+function presenceReceptionInner_(action, durationMinutes, repeat) {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   if (c.p.getProperty('PRESENCE_OWNER_ENABLED') !== '1') return { code: 'disabled' };
@@ -1576,6 +1576,7 @@ export function presenceReception_(action, durationMinutes, repeat) {
   }
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(2000)) return { code: 'busy' };
+  let result;
   try {
     const now = Date.now();
     const cache = CacheService.getScriptCache();
@@ -1583,8 +1584,10 @@ export function presenceReception_(action, durationMinutes, repeat) {
       if (action === 'ensure') {
         const existing = presenceReceptionState_(cache, now);
         if (existing) {
-          if (repeat && !existing.repeat) {
-            existing.repeat = true;
+          let changed = false;
+          if (!existing.id) { existing.id = Utilities.getUuid(); changed = true; }
+          if (repeat && !existing.repeat) { existing.repeat = true; changed = true; }
+          if (changed) {
             cache.put(TRIP_KEY, JSON.stringify(existing),
               Math.ceil((existing.expires - now) / 1000));
           }
@@ -1594,7 +1597,7 @@ export function presenceReception_(action, durationMinutes, repeat) {
       const expires = now + durationMinutes * 60 * 1000;
       cache.remove(TRIP_RESULT_KEY);
       cache.remove(PRESENCE_REPEAT_KEY);
-      cache.put(TRIP_KEY, JSON.stringify({ expires, repeat: repeat === true }),
+      cache.put(TRIP_KEY, JSON.stringify({ expires, repeat: repeat === true, id: Utilities.getUuid() }),
         durationMinutes * 60);
       return presenceReceptionOpenResult_(expires, now);
     }
@@ -1610,6 +1613,19 @@ export function presenceReception_(action, durationMinutes, repeat) {
   } finally {
     lock.releaseLock();
   }
+}
+
+export function presenceReception_(action, durationMinutes, repeat) {
+  const result = presenceReceptionInner_(action, durationMinutes, repeat);
+  // The first automatic measurement is sent by GAS too, never by
+  // the browser, so the two cannot duplicate it. The tick itself
+  // re-checks consent and the 3-minute interval, so an already
+  // running repeat is not sent twice.
+  if (repeat && result && result.code === 'open' &&
+      (action === 'open' || action === 'ensure')) {
+    presenceRepeatTick();
+  }
+  return result;
 }
 
 export function presenceOwnerDraft_() {
@@ -1632,7 +1648,7 @@ export function presenceOwnerDraft_() {
   };
 }
 
-export function presenceOwnerStart_(approved, fromTick) {
+export function presenceOwnerStart_(approved, fromTick, receptionId) {
   const c = presenceOwnerConfig_();
   if (!c) return { code: 'unavailable' };
   const lock = LockService.getUserLock();
@@ -1655,6 +1671,16 @@ export function presenceOwnerStart_(approved, fromTick) {
     // coarse location until it expires or is closed. A duplicate
     // request while one is pending maps to busy above.
     const cache = CacheService.getScriptCache();
+    // Immediately before sending, confirm the same reception is
+    // still open and still consented to repeating. A close/reopen
+    // (even as reception-only) since the tick read its state must
+    // not receive this mail.
+    if (fromTick) {
+      const current = presenceReceptionState_(cache, Date.now());
+      if (!current || !current.repeat || current.id !== receptionId) {
+        return { code: 'repeat_off' };
+      }
+    }
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, TRIP_REQUEST_MS / 1000);
     try {
@@ -1664,13 +1690,15 @@ export function presenceOwnerStart_(approved, fromTick) {
       // The mail may or may not have left: never let the repeat
       // tick send another one for this reception.
       cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
-        lastStartedAt: Date.now(), halted: true,
+        lastStartedAt: Date.now(), halted: true, receptionId: receptionId || null,
       }), 6 * 60 * 60);
       return { code: 'send_unknown' };
     }
+    const current = presenceReceptionState_(cache, Date.now());
     cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
       lastStartedAt: Date.now(),
       requestId: fromTick ? r.requestId : null,
+      receptionId: receptionId || (current && current.id) || null,
     }), 6 * 60 * 60);
     return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
   } finally {
@@ -1771,19 +1799,25 @@ export function presenceRepeatTick() {
   // opening reception; "reception only" never sends mail by itself.
   if (!reception.repeat) return { code: 'repeat_off' };
   const raw = cache.get(PRESENCE_REPEAT_KEY);
-  const state = raw ? JSON.parse(raw) : null;
+  let state = raw ? JSON.parse(raw) : null;
+  // Repeat state from a previous reception never applies to this one.
+  if (state && state.receptionId && state.receptionId !== reception.id) {
+    cache.remove(PRESENCE_REPEAT_KEY);
+    state = null;
+  }
   if (state && state.halted) return { code: 'repeat_halted' };
   if (state && state.requestId) {
     const result = presenceOwnerResult_(state.requestId);
     if (result.code === 'received') {
       cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
-        lastStartedAt: state.lastStartedAt,
+        lastStartedAt: state.lastStartedAt, receptionId: reception.id,
       }), 6 * 60 * 60);
     } else if (result.code !== 'waiting') {
       // Unconfirmed outcome: stop repeating instead of sending
       // the next mail on top of an unknown state.
       cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
         lastStartedAt: state.lastStartedAt, halted: true,
+        receptionId: reception.id,
       }), 6 * 60 * 60);
       return { code: 'repeat_halted' };
     }
@@ -1794,7 +1828,7 @@ export function presenceRepeatTick() {
   }
   const draft = presenceOwnerDraft_();
   if (!draft.to) return draft;
-  return presenceOwnerStart_(draft, true);
+  return presenceOwnerStart_(draft, true, reception.id);
 }
 
 export function presenceOwnerSave_(props, capturedAt, latitude, longitude) {
