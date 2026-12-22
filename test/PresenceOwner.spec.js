@@ -953,9 +953,15 @@ describe('presenceRepeatTick', () => {
   it('fails closed when the wake-mail route breaks mid-reception', () => {
     expect(Code.presenceReception_('open', 15).code).toBe('open');
     cache.set('trip-location-v1', { value: JSON.stringify({ expires: TIME + 15*60*1000, repeat: true, id: 'r1' }), ttl: 900 });
+    const gmailToken = props.GMAIL_GAS_TOKEN;
     props.GMAIL_GAS_TOKEN = 'short';
     expect(Code.presenceRepeatTick()).toEqual({ code: 'unavailable' });
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    props.GMAIL_GAS_TOKEN = gmailToken;
+    // No send was established for this reception, so status must
+    // not claim it is measuring.
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_not_started');
   });
 
   it('halts repeating after an unknown send outcome', () => {
@@ -1021,10 +1027,29 @@ describe('presenceRepeatTick', () => {
     st.halted = true;
     cache.set('presence-repeat-v1', { value: JSON.stringify(st), ttl: 21600 });
     expect(Code.presenceReception_('status').repeatCode).toBe('repeat_halted');
-    // Stale state from a previous reception does not halt this one.
+    // Stale state from a previous reception neither halts nor
+    // proves a start for this one: it has not started yet.
     st.receptionId = 'old';
     cache.set('presence-repeat-v1', { value: JSON.stringify(st), ttl: 21600 });
-    expect(Code.presenceReception_('status').repeatCode).toBe('measuring');
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_not_started');
+    // No repeat state at all is likewise not measuring, even
+    // though reception consented to repeating.
+    cache.delete('presence-repeat-v1');
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_not_started');
+    // A matching state without a confirmed send is not measuring.
+    const id = JSON.parse(cache.get('trip-location-v1').value).id;
+    cache.set('presence-repeat-v1', {
+      value: JSON.stringify({ receptionId: id }), ttl: 21600,
+    });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_not_started');
+    // The tick halts on that unknown state instead of sending.
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
   });
 
   it('reports an unconfirmed first send instead of measuring', () => {
@@ -1032,6 +1057,62 @@ describe('presenceRepeatTick', () => {
     const opened = Code.presenceReception_('open', 15, true);
     expect(opened.code).toBe('open');
     expect(opened.repeatCode).toBe('send_unknown');
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+  });
+
+  it('keeps automatic sending stopped on unreadable repeat state', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    cache.set('presence-repeat-v1', { value: 'not-json', ttl: 21600 });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    // The halt is now readable and tied to this reception.
+    const id = JSON.parse(cache.get('trip-location-v1').value).id;
+    expect(JSON.parse(cache.get('presence-repeat-v1').value))
+      .toEqual({ halted: true, receptionId: id });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+  });
+
+  it('ties a manual unknown send to this reception and halts repeat', () => {
+    expect(Code.presenceReception_('open', 15).code).toBe('open');
+    const id = JSON.parse(cache.get('trip-location-v1').value).id;
+    mailError = new Error('mail down');
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_(draft).code).toBe('send_unknown');
+    mailError = null;
+    expect(JSON.parse(cache.get('presence-repeat-v1').value))
+      .toEqual(expect.objectContaining({ halted: true, receptionId: id }));
+    // Upgrading to repeat must not send on top of the unknown mail.
+    const ensured = Code.presenceReception_('ensure', 15, true);
+    expect(ensured.repeatCode).toBe('repeat_halted');
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a legacy halt without a reception id as halted', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    cache.set('presence-repeat-v1', {
+      value: JSON.stringify({ lastStartedAt: TIME, halted: true, receptionId: null }),
+      ttl: 21600,
+    });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_halted');
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    // A non-halted state without a reception id proves no start
+    // for this reception either.
+    cache.set('presence-repeat-v1', {
+      value: JSON.stringify({ lastStartedAt: TIME, receptionId: null }),
+      ttl: 21600,
+    });
+    expect(Code.presenceReception_('status').repeatCode)
+      .toBe('repeat_not_started');
   });
 
   it('does not confirm close while a send holds the user lock', () => {

@@ -1550,17 +1550,47 @@ function presenceReceptionOpenResult_(expires, now, repeat, repeatCode) {
     expiresAt: new Date(expires).toISOString(),
     remainingSec: Math.ceil((expires - now) / 1000),
     repeat: repeat === true,
-    repeatCode: repeatCode || (repeat ? 'measuring' : 'off'),
+    // Opening reception alone confirms no measurement: only a tick
+    // result (waiting / waiting_interval) or a status backed by a
+    // confirmed send for this reception may read as measuring.
+    repeatCode: repeatCode || (repeat ? 'repeat_not_started' : 'off'),
   };
+}
+
+/**
+ * The repeat state, or a halted sentinel when the stored value is
+ * unreadable. An unknown state must never be treated as "no state
+ * yet" and sent on top of: automatic sending stays stopped until
+ * the owner stops and restarts reception.
+ */
+function presenceRepeatState_(cache) {
+  const raw = cache.get(PRESENCE_REPEAT_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return { halted: true, corrupt: true };
+  }
 }
 
 function presenceRepeatCode_(cache, reception) {
   if (!reception.repeat) return 'off';
-  const raw = cache.get(PRESENCE_REPEAT_KEY);
-  const state = raw ? JSON.parse(raw) : null;
-  if (state && state.receptionId && reception.id &&
-      state.receptionId !== reception.id) return 'measuring';
-  return state && state.halted ? 'repeat_halted' : 'measuring';
+  const state = presenceRepeatState_(cache);
+  if (state && state.corrupt) return 'repeat_halted';
+  // A halt recorded without a reception id (manual send) still
+  // stops the tick, so status must report the halt, not a start.
+  if (state && state.halted && !state.receptionId) return 'repeat_halted';
+  // State left by another reception (or no state at all) proves no
+  // send for this reception yet, however the previous one ended.
+  if (!state ||
+      (state.receptionId || null) !== reception.id) {
+    return 'repeat_not_started';
+  }
+  if (state.halted) return 'repeat_halted';
+  // Measuring requires a confirmed send recorded for this
+  // reception; consent alone (repeat: true) is not a start.
+  return Number.isFinite(state.lastStartedAt)
+    ? 'measuring' : 'repeat_not_started';
 }
 
 /**
@@ -1712,9 +1742,13 @@ export function presenceOwnerStart_(approved, fromTick, receptionId) {
     } catch (_) {
       cache.remove(key);
       // The mail may or may not have left: never let the repeat
-      // tick send another one for this reception.
+      // tick send another one for this reception. Record which
+      // reception halted (a manual send has no tick receptionId),
+      // so status can report the halt for exactly this reception.
+      const haltedReception = presenceReceptionState_(cache, Date.now());
       cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
-        lastStartedAt: Date.now(), halted: true, receptionId: receptionId || null,
+        lastStartedAt: Date.now(), halted: true,
+        receptionId: receptionId || (haltedReception && haltedReception.id) || null,
       }), 6 * 60 * 60);
       return { code: 'send_unknown' };
     }
@@ -1822,14 +1856,29 @@ export function presenceRepeatTick() {
   // Repeat measuring only when the owner explicitly chose it when
   // opening reception; "reception only" never sends mail by itself.
   if (!reception.repeat) return { code: 'repeat_off' };
-  const raw = cache.get(PRESENCE_REPEAT_KEY);
-  let state = raw ? JSON.parse(raw) : null;
+  let state = presenceRepeatState_(cache);
+  if (state && state.corrupt) {
+    // Unknown repeat state: keep automatic sending stopped and
+    // replace it with a readable halt for this reception.
+    cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+      halted: true, receptionId: reception.id,
+    }), 6 * 60 * 60);
+    return { code: 'repeat_halted' };
+  }
   // Repeat state from a previous reception never applies to this one.
   if (state && state.receptionId && state.receptionId !== reception.id) {
     cache.remove(PRESENCE_REPEAT_KEY);
     state = null;
   }
   if (state && state.halted) return { code: 'repeat_halted' };
+  if (state && !Number.isFinite(state.lastStartedAt)) {
+    // A state without a confirmed start is not a licence to send
+    // on top of it; halt until the owner stops and restarts.
+    cache.put(PRESENCE_REPEAT_KEY, JSON.stringify({
+      halted: true, receptionId: reception.id,
+    }), 6 * 60 * 60);
+    return { code: 'repeat_halted' };
+  }
   if (state && state.requestId) {
     const result = presenceOwnerResult_(state.requestId);
     if (result.code === 'received') {
