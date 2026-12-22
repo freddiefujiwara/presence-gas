@@ -206,6 +206,13 @@ Device requests need the `API_TOKEN` script property as `token`.
 (The owner API above uses owner session / share tokens instead;
 `API_TOKEN` does not authorize it.)
 
+UrlFetch consumption counts (`action=urlfetch_stats`, GET or POST)
+take a live owner session, or the dedicated `URLFETCH_STATS_TOKEN`
+script property sent as `token`. That token reads the counts only —
+it is not `API_TOKEN` and unlocks nothing else — and while the
+property is unset or empty the token entry rejects every request.
+Share tokens and `API_TOKEN` do not read the counts.
+
 Write an event:
 
 ```

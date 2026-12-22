@@ -453,6 +453,56 @@ describe('urlfetch_stats auth (presence-gas)', () => {
     }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
   });
 
+  it('allows the dedicated URLFETCH_STATS_TOKEN on GET and POST, stats only', async () => {
+    const Code = await load({
+      API_TOKEN: 'api-token',
+      URLFETCH_STATS_TOKEN: 'stats-token',
+      SPREADSHEET_ID: 'sheet-id',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'stats-token' },
+    }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    expect(parse(Code.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: 'stats-token' }),
+      },
+    }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    const expected = { status: 401, error: 'unauthorized' };
+    // Wrong length and same-length mismatch both fail.
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'wrong' },
+    }))).toEqual(expected);
+    expect(parse(Code.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: 'stats-tokem' }),
+      },
+    }))).toEqual(expected);
+    // The stats token is not API_TOKEN: it unlocks nothing else.
+    expect(parse(Code.doGet({ parameter: { token: 'stats-token' } })))
+      .toEqual({ error: 'Unauthorized.' });
+    expect(parse(Code.doPost({
+      postData: { contents: JSON.stringify({ token: 'stats-token' }) },
+    }))).toEqual({ error: 'Unauthorized.' });
+  });
+
+  it('fails the stats token entry closed while URLFETCH_STATS_TOKEN is empty', async () => {
+    const Code = await load({
+      URLFETCH_STATS_TOKEN: '',
+      SPREADSHEET_ID: 'sheet-id',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    const expected = { status: 401, error: 'unauthorized' };
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'stats-token' },
+    }))).toEqual(expected);
+    expect(parse(Code.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: '' }),
+      },
+    }))).toEqual(expected);
+  });
+
   it('drops small pending counts at doGet/doPost exit and flushes 20', async () => {
     const Code = await load({ SPREADSHEET_ID: 'sheet-id' });
     Code.meteredFetch_('https://example.com/');

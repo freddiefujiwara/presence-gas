@@ -104,11 +104,13 @@ export function doGet(e) {
 
 function doGetInner_(e) {
   const params = (e && e.parameter) || {};
-  // UrlFetch counts are owner-only: a live owner session token.
+  // UrlFetch counts take a live owner session token, or the
+  // dedicated URLFETCH_STATS_TOKEN as `token` (stats only).
   // Share tokens and API_TOKEN do not unlock them (same scoping as
   // the presence_owner_* actions).
   if (params.action === 'urlfetch_stats') {
-    if (!validateOwnerToken_(params.session_token)) {
+    if (!urlFetchStatsTokenMatches_(params.token)
+      && !validateOwnerToken_(params.session_token)) {
       return createJsonResponse({ status: 401, error: 'unauthorized' });
     }
     return createJsonResponse({ ok: true, counts: urlFetchStats_() });
@@ -157,7 +159,8 @@ function doPostInner_(e) {
     body = {};
   }
   if (body.action === 'urlfetch_stats') {
-    if (!validateOwnerToken_(body.session_token)) {
+    if (!urlFetchStatsTokenMatches_(body.token)
+      && !validateOwnerToken_(body.session_token)) {
       return createJsonResponse({ status: 401, error: 'unauthorized' });
     }
     return createJsonResponse({ ok: true, counts: urlFetchStats_() });
@@ -1785,9 +1788,11 @@ function migrateOwnerLocationSheet_(book, eventsSheet) {
 // 14 days), taken under LockService.getScriptLock() so concurrent
 // executions cannot overwrite each other's increment. Metering
 // failures are swallowed and never block the real request. Reading
-// the counts (action=urlfetch_stats) is wired inside each app's
-// owner authentication; there is no unauthenticated stats response
-// here.
+// the counts (action=urlfetch_stats) takes the owner session or
+// the dedicated URLFETCH_STATS_TOKEN script property (stats only:
+// that token unlocks nothing else, and while it is unset the
+// token entry fails closed); there is no unauthenticated stats
+// response here.
 var urlFetchPending_ = 0;
 var urlFetchPendingSince_ = 0;
 var urlFetchPendingDate_ = '';
@@ -1887,4 +1892,18 @@ export function urlFetchStats_() {
     });
   } catch (e) { /* empty */ }
   return counts;
+}
+// Constant-time check of the dedicated stats token, mirroring
+// statusboard-gas: unset/empty property, a non-string or
+// wrong-length candidate, and any mismatch all fail closed.
+export function urlFetchStatsTokenMatches_(provided) {
+  var expected = PropertiesService.getScriptProperties()
+    .getProperty('URLFETCH_STATS_TOKEN');
+  if (typeof provided !== 'string' || typeof expected !== 'string'
+    || !expected || provided.length !== expected.length) return false;
+  var diff = 0;
+  for (var i = 0; i < provided.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
 }
