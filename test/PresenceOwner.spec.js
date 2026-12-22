@@ -1100,6 +1100,33 @@ describe('presenceRepeatTick', () => {
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the halt when a manual one-shot succeeds', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    const halted = JSON.stringify(
+      { lastStartedAt: TIME, halted: true, receptionId: 'r1' });
+    cache.set('presence-repeat-v1', { value: halted, ttl: 21600 });
+    props.PRESENCE_REPEAT_STATE_V1 = halted;
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_(draft).code).toBe('waiting');
+    // The manual success must not clear the halt.
+    expect(JSON.parse(props.PRESENCE_REPEAT_STATE_V1).halted).toBe(true);
+    vi.setSystemTime(TIME + 180 * 1000);
+    expect(Code.presenceRepeatTick()).toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks the halt immediately before a tick send', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    const halted = JSON.stringify(
+      { lastStartedAt: TIME, halted: true, receptionId: 'r1' });
+    cache.set('presence-repeat-v1', { value: halted, ttl: 21600 });
+    props.PRESENCE_REPEAT_STATE_V1 = halted;
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_(draft, true, 'r1'))
+      .toEqual({ code: 'repeat_halted' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
   it('reports a legacy halt without a reception id as halted', () => {
     seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
     cache.set('presence-repeat-v1', {

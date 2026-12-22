@@ -1771,6 +1771,14 @@ export function presenceOwnerStart_(approved, fromTick, receptionId) {
       if (!current || !current.repeat || current.id !== receptionId) {
         return { code: 'repeat_off' };
       }
+      // Recheck the halt state under the same lock, immediately
+      // before sending: a halt recorded after the tick read its
+      // state (overlapping processing) must stop this send too.
+      const repeatState = presenceRepeatState_(cache);
+      if (repeatState && (repeatState.halted ||
+          (repeatState.receptionId && repeatState.receptionId !== receptionId))) {
+        return { code: 'repeat_halted' };
+      }
     }
     const key = 'presence-owner-request:' + r.requestId;
     cache.put(key, c.owner, TRIP_REQUEST_MS / 1000);
@@ -1790,11 +1798,16 @@ export function presenceOwnerStart_(approved, fromTick, receptionId) {
       return { code: 'send_unknown' };
     }
     const current = presenceReceptionState_(cache, Date.now());
-    presenceRepeatSave_(cache, {
-      lastStartedAt: Date.now(),
-      requestId: fromTick ? r.requestId : null,
-      receptionId: receptionId || (current && current.id) || null,
-    });
+    const existing = presenceRepeatState_(cache);
+    // A manual one-shot success must never clear a halt: automatic
+    // sending stays stopped until reception is closed and reopened.
+    if (!(existing && existing.halted && !fromTick)) {
+      presenceRepeatSave_(cache, {
+        lastStartedAt: Date.now(),
+        requestId: fromTick ? r.requestId : null,
+        receptionId: receptionId || (current && current.id) || null,
+      });
+    }
     return { code: 'waiting', requestId: r.requestId, expiresAt: r.expiresAt };
   } finally {
     lock.releaseLock();
