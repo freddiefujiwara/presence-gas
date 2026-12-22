@@ -1296,6 +1296,35 @@ describe('presenceRepeatTick', () => {
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
+  it('does not switch reception while a send holds the user lock', () => {
+    expect(Code.presenceReception_('open', 15, true).code).toBe('open');
+    const id = JSON.parse(cache.get('trip-location-v1').value).id;
+    userLockOk = false;
+    expect(Code.presenceReception_('open', 30))
+      .toEqual({ code: 'busy', active: true });
+    expect(Code.presenceReception_('ensure', 30, true))
+      .toEqual({ code: 'busy', active: true });
+    expect(JSON.parse(cache.get('trip-location-v1').value).id).toBe(id);
+  });
+
+  it('a reception switch attempted mid-send cannot precede the old mail', () => {
+    seedReception(TIME + 15 * 60 * 1000, { repeat: true, id: 'r1' });
+    let switchResult;
+    global.UrlFetchApp.fetch.mockImplementationOnce(() => {
+      // The send holds the user lock here, so switching reception
+      // is refused until this mail has finished.
+      userLockOk = false;
+      switchResult = Code.presenceReception_('open', 30);
+      userLockOk = true;
+      return { getContentText: () => JSON.stringify(mailResponse) };
+    });
+    const draft = Code.presenceOwnerDraft_();
+    expect(Code.presenceOwnerStart_(draft, true, 'r1').code)
+      .toBe('waiting');
+    expect(switchResult).toEqual({ code: 'busy', active: true });
+    expect(JSON.parse(cache.get('trip-location-v1').value).id).toBe('r1');
+  });
+
   it('does not confirm close while a send holds the user lock', () => {
     expect(Code.presenceReception_('open', 15, true).code).toBe('open');
     userLockOk = false;

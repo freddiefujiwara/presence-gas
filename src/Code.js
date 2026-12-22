@@ -1732,19 +1732,23 @@ function presenceReceptionInner_(action, durationMinutes, repeat) {
 }
 
 export function presenceReception_(action, durationMinutes, repeat) {
-  // Serialize close with any in-flight wake-mail send (which holds
-  // the user lock): the stop response is only returned after that
-  // send has finished, so no mail completes after a confirmed stop.
-  if (action === 'close') {
+  // Serialize close and reception switching (open/ensure) with
+  // any in-flight wake-mail send (which holds the user lock):
+  // the response is only returned after that send has finished,
+  // so no mail for the old reception is sent after a confirmed
+  // stop or after the reception has been switched.
+  let result;
+  if (action === 'close' || action === 'open' || action === 'ensure') {
     const userLock = LockService.getUserLock();
     if (!userLock.tryLock(30000)) return { code: 'busy', active: true };
     try {
-      return presenceReceptionInner_(action, durationMinutes, repeat);
+      result = presenceReceptionInner_(action, durationMinutes, repeat);
     } finally {
       userLock.releaseLock();
     }
+  } else {
+    result = presenceReceptionInner_(action, durationMinutes, repeat);
   }
-  const result = presenceReceptionInner_(action, durationMinutes, repeat);
   // The first automatic measurement is sent by GAS too, never by
   // the browser, so the two cannot duplicate it. The tick itself
   // re-checks consent and the 3-minute interval, so an already
