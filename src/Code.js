@@ -179,10 +179,10 @@ function doPostInner_(e) {
     const share = !owner && validateShareToken_(body.share_token);
     if (body.action === 'presence_owner_events') {
       if (!owner && !share) return createJsonResponse({ status: 401, error: 'unauthorized' });
-      const placesAccess = body.resolvePlaces === true ? historyPlacesAccess_(owner || share, Boolean(share)) : '';
+      const placesAccess = body.resolvePlaces === true ? historyPlacesAccess_() : '';
       return createJsonResponse(readOwnerEvents_(placesAccess));
     }
-    if ((!owner && !share) || historyPlacesAccess_(owner || share, Boolean(share)) !== 'allowed') {
+    if ((!owner && !share) || historyPlacesAccess_() !== 'allowed') {
       return createJsonResponse({ status: 403, code: 'unavailable' });
     }
     return createJsonResponse(registerHistoryPlace_(body));
@@ -621,15 +621,10 @@ function readHistoryPlaceCoordinates_(props) {
   return places;
 }
 
-function historyPlacesAccess_(session, share = false) {
-  const props = PropertiesService.getScriptProperties();
-  const configured = (props.getProperty('PRESENCE_HISTORY_REGISTRATION_EMAIL') || '').trim().toLowerCase();
-  const allowed = getAllowedEmails_();
-  const owner = configured || (allowed.length === 1 ? allowed[0] : '');
-  if (!owner || !allowed.includes(owner)) return '';
-  if (share) return 'allowed';
-  if (!session.email) return 'reauthenticate';
-  return session.email === owner ? 'allowed' : '';
+function historyPlacesAccess_() {
+  // Owner and magic-link (share) sessions share the same place
+  // permissions; there is no separate registration account.
+  return 'allowed';
 }
 
 const REGISTERED_PLACES = 'PRESENCE_HISTORY_REGISTERED_PLACES';
@@ -785,7 +780,10 @@ function handlePlaceCandidate_(body) {
   const unauthorized = { status: 401, code: 'unauthorized' };
   const unavailable = { status: 503, code: 'unavailable' };
   const stale = { status: 409, code: 'stale_candidate' };
-  if (typeof body.session_token !== 'string' || !body.session_token) return unauthorized;
+  const token = typeof body.session_token === 'string' && body.session_token
+    ? body.session_token
+    : (typeof body.share_token === 'string' ? body.share_token : '');
+  if (!token) return unauthorized;
   const props = PropertiesService.getScriptProperties();
   let lock;
   try {
@@ -799,12 +797,11 @@ function handlePlaceCandidate_(body) {
       lock = scriptLock;
     }
     const owner = validateOwnerToken_(body.session_token);
-    if (!owner) return unauthorized;
-    const access = historyPlacesAccess_(owner, false);
-    if (access !== 'allowed') return { status: 403, code: access === 'reauthenticate' ? access : 'unavailable' };
+    const share = !owner && validateShareToken_(body.share_token);
+    if (!owner && !share) return unauthorized;
 
     const cache = CacheService.getScriptCache();
-    const prefix = `presence-candidate-v1:${hashSessionToken_(body.session_token)}:`;
+    const prefix = `presence-candidate-v1:${hashSessionToken_(token)}:`;
     const dismissed = readDismissedCells_(props);
     if (isList) {
       const cells = collectPlaceCandidates_(props, spreadsheetId, dismissed).slice(0, CANDIDATE_LIMIT);
@@ -1491,13 +1488,6 @@ function handlePresenceOwnerAction_(body) {
   const share = !owner && body.share_token && validateShareToken_(body.share_token);
   if (!owner && !share) {
     return { status: 401, error: 'unauthorized' };
-  }
-  // Repeat measuring is the owner's own operation: a share
-  // (magic-link) session may open reception and request one
-  // location, but may never start or upgrade to 3-minute repeat
-  // measuring. Checked before any state changes.
-  if (body.repeat === true && !owner) {
-    return { code: 'repeat_owner_only' };
   }
   if (body.action.startsWith('presence_reception_')) {
     return presenceReception_(

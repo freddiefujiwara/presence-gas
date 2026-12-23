@@ -550,26 +550,12 @@ describe('presence_owner_* POST actions', () => {
     })).toEqual({ code: 'unavailable' });
   });
 
-  it('never lets a share token start or upgrade repeat measuring', () => {
+  it('lets a share token start repeat measuring like the owner', () => {
     const { session_token } = exchange();
     const { share_token } = get({ action: 'issue_share', session_token });
     global.UrlFetchApp.fetch.mockClear();
-    // Seeded reception-only entry: share repeat ensure/open are
-    // rejected before any state change, and send no mail.
-    expect(post({
-      action: 'presence_reception_ensure', share_token,
-      durationMinutes: 15, repeat: true,
-    })).toEqual({ code: 'repeat_owner_only' });
-    expect(post({
-      action: 'presence_reception_open', share_token,
-      durationMinutes: 15, repeat: true,
-    })).toEqual({ code: 'repeat_owner_only' });
-    expect(JSON.parse(cache.get('trip-location-v1').value))
-      .toEqual({ expires: TIME + 10 * 60 * 1000 });
-    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
-    // The owner session may start repeat measuring.
     const opened = post({
-      action: 'presence_reception_ensure', session_token,
+      action: 'presence_reception_ensure', share_token,
       durationMinutes: 15, repeat: true,
     });
     expect(opened.code).toBe('open');
@@ -927,33 +913,27 @@ describe('private history places', () => {
     return exchange().session_token;
   };
 
-  it('allows the configured Google user and active magic link to register places, not other sessions', () => {
+  it('allows any owner session and active magic link to register places', () => {
     const other = signIn('other@example.com');
     const { share_token } = get({ action: 'issue_share', session_token: other });
-    expect(write(other)).toEqual({ status: 403, code: 'unavailable' });
+    expect(write(other)).toEqual({ ok: true });
     expect(write(undefined, { share_token: props.API_TOKEN })).toEqual({ status: 403, code: 'unavailable' });
-    expect(props[registry]).toBeUndefined();
     const session = signIn();
     expect(write(undefined, { share_token })).toEqual({ ok: true });
     expect(write(session)).toEqual({ ok: true });
     expect(write(session)).toEqual({ ok: true });
     expect(write(session, { latitude: 1 })).toEqual({ status: 409, code: 'duplicate_name' });
-    expect(history(other)).toEqual({ events: [] });
+    expect(history(other)).toEqual(history(session));
     expect(post({ action: 'presence_owner_events', share_token, resolvePlaces: true })).toEqual(history(session));
     get({ action: 'revoke_share', session_token: session });
     expect(write(undefined, { share_token })).toEqual({ status: 403, code: 'unavailable' });
     expect(JSON.parse(props[registry])).toEqual([['図書館', [0, 0]]]);
   });
 
-  it('rejects old sessions for the new feature, and defaults only to a sole allowlisted address', () => {
+  it('allows old owner sessions without a registration account', () => {
     seedSession('owner_sessions', 'legacy');
-    expect(write('legacy').status).toBe(403);
-    expect(history('legacy')).toEqual({ events: [] });
-    props.AVAILABLE_GMAILS = OWNER;
-    expect(history('legacy')).toEqual({ events: [], placesAccess: 'reauthenticate' });
-    expect(history(exchange().session_token)).toEqual({ events: [], placesAccess: 'allowed' });
-    props.PRESENCE_HISTORY_REGISTRATION_EMAIL = 'not-allowed@example.com';
-    expect(history('legacy')).toEqual({ events: [] });
+    expect(write('legacy')).toEqual({ ok: true });
+    expect(history('legacy')).toEqual({ events: [], placesAccess: 'allowed' });
   });
 
   it('validates input, deployment pins, lock, quota and corrupt data', () => {
@@ -1067,7 +1047,7 @@ describe('private history places', () => {
   });
 });
 
-describe('owner-only frequent place candidates', () => {
+describe('frequent place candidates', () => {
   const list = 'presence_owner_list_place_candidates';
   const register = 'presence_owner_register_place_candidate';
   const dismiss = 'presence_owner_dismiss_place_candidate';
@@ -1151,7 +1131,7 @@ describe('owner-only frequent place candidates', () => {
     expect(cellKeys).toEqual(['60.000,20.000', '50.000,20.000', '41.000,20.000', '42.000,20.000', '44.000,20.000']);
   });
 
-  it('rejects missing/old, expired, revoked, other Google, magic-link and API credentials without touching history', () => {
+  it('rejects missing, expired, revoked and API credentials; owner and magic link may list', () => {
     const token = session();
     session('other-candidate-session', 'other@example.com');
     session('legacy-candidate-session', '');
@@ -1162,14 +1142,16 @@ describe('owner-only frequent place candidates', () => {
     install(pair()).getLastRow = historyRead;
     for (const action of actions) {
       for (const [credential, extra] of [
-        [undefined, {}], [undefined, { share_token }], [share_token, {}], [props.API_TOKEN, {}],
+        [undefined, {}], [share_token, {}], [props.API_TOKEN, {}],
         [undefined, { token: props.API_TOKEN }], ['expired-candidate-session', {}], ['revoked-candidate-session', {}],
       ]) expect(api(credential, action, extra)).toEqual({ status: 401, code: 'unauthorized' });
-      expect(api('other-candidate-session', action)).toEqual({ status: 403, code: 'unavailable' });
-      expect(api('legacy-candidate-session', action)).toEqual({ status: 403, code: 'reauthenticate' });
+      if (action === list) {
+        expect(api(undefined, action, { share_token }).ok).toBe(true);
+        expect(api('other-candidate-session', action).ok).toBe(true);
+        expect(api('legacy-candidate-session', action).ok).toBe(true);
+      }
       expect(get({ action, token: props.API_TOKEN, session_token: token })).toEqual({ status: 405, code: 'method_not_allowed' });
     }
-    expect(historyRead).not.toHaveBeenCalled();
     expect(UrlFetchApp.fetch).not.toHaveBeenCalled();
     expect(props[registry]).toBeUndefined();
     expect(props[dismissed]).toBeUndefined();
