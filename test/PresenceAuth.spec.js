@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import * as Code from '../src/Code.js';
 
 // Dummy fixtures only: example addresses, fictional tokens and a
-// fixed clock. The digest stub is a reversible toy hash so tests can
-// seed session rows; production uses SHA-256 via Utilities.
+// fixed clock. The digest stub is real SHA-256 (signed bytes, like
+// Apps Script) so session rows and JWT verification share it.
 const TIME = Date.parse('2026-01-01T00:00:00Z');
 const TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const OWNER = 'owner@example.com';
@@ -12,10 +13,48 @@ const HEADERS = [
   'revoked_at', 'access_count', 'last_accessed_at',
 ];
 
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy data only.
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_KID = 'test-key-1';
+const TEST_JWK = {
+  ...testPublicKey.export({ format: 'jwk' }),
+  kid: TEST_KID,
+  alg: 'RS256',
+  use: 'sig',
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) => Buffer.from(
+  typeof value === 'string' ? value : JSON.stringify(value),
+  'utf8',
+).toString('base64url');
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(TIME / 1000);
+  const signingInput = [
+    base64Url({ alg: 'RS256', typ: 'JWT', kid: TEST_KID, ...header }),
+    base64Url({
+      iss: 'https://accounts.google.com',
+      aud: 'dummy-client-id',
+      exp: now + 3600,
+      iat: now,
+      email_verified: 'true',
+      email: 'OWNER@example.com',
+      sub: 'dummy-subject',
+      ...claims,
+    }),
+  ].join('.');
+  const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), testPrivateKey)
+    .toString('base64url');
+  return signingInput + '.' + signature;
+};
+
 let props;
 let sheets;
 let cache;
-let tokeninfo;
+let jwksFetch;
 let uuidCount;
 
 function makeSheet(rows = [], formulaRows = []) {
@@ -69,8 +108,8 @@ function seedSession(sheetName, token, overrides = {}) {
   return row;
 }
 
-function exchange() {
-  const res = get({ action: 'exchange_session', id_token: 'dummy-id-token' });
+function exchange(idToken = makeIdToken()) {
+  const res = get({ action: 'exchange_session', id_token: idToken });
   expect(res.session_token).toBeTruthy();
   return res;
 }
@@ -81,6 +120,7 @@ beforeEach(() => {
     SPREADSHEET_ID: 'dummy-spreadsheet',
     AVAILABLE_GMAILS: 'Owner@Example.com, other@example.com,,',
     GOOGLE_OAUTH_CLIENT_ID: 'dummy-client-id',
+    GOOGLE_JWKS_JSON: TEST_JWKS,
     PRESENCE_OWNER_SPREADSHEET_ID: 'dummy-spreadsheet',
     PRESENCE_OWNER_EMAIL: OWNER,
     PRESENCE_OWNER_RECIPIENT: 'wake@example.com',
@@ -101,17 +141,9 @@ beforeEach(() => {
     ttl: 600,
   });
   uuidCount = 0;
-  tokeninfo = {
-    code: 200,
-    payload: {
-      iss: 'https://accounts.google.com',
-      aud: 'dummy-client-id',
-      exp: Math.floor(TIME / 1000) + 3600,
-      email_verified: 'true',
-      email: 'OWNER@example.com',
-      sub: 'dummy-subject',
-    },
-  };
+  // JWKS refresh handler for unknown-kid tests; null means any
+  // certs fetch is unexpected (known-kid sign-in is local).
+  jwksFetch = null;
 
   vi.useFakeTimers();
   vi.setSystemTime(TIME);
@@ -150,11 +182,12 @@ beforeEach(() => {
   });
   vi.stubGlobal('UrlFetchApp', {
     fetch: vi.fn((url) => {
-      if (String(url).startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        if (tokeninfo.throwValue !== undefined) throw tokeninfo.throwValue;
+      if (String(url).startsWith('https://www.googleapis.com/oauth2/v3/certs')) {
+        if (!jwksFetch) throw new Error('JWKS fetch must not be called');
+        if (jwksFetch.throwValue !== undefined) throw jwksFetch.throwValue;
         return {
-          getResponseCode: () => tokeninfo.code,
-          getContentText: () => JSON.stringify(tokeninfo.payload),
+          getResponseCode: () => jwksFetch.code,
+          getContentText: () => jwksFetch.text,
         };
       }
       return {
@@ -177,9 +210,11 @@ beforeEach(() => {
   });
   vi.stubGlobal('Utilities', {
     DigestAlgorithm: { SHA_256: 'SHA_256' },
+    Charset: { UTF_8: 'UTF_8' },
     computeDigest: (algorithm, value) => {
       expect(algorithm).toBe('SHA_256');
-      return [-128, ...String(value).split('').map((ch) => ch.charCodeAt(0) - 64)];
+      return [...createHash('sha256').update(String(value), 'utf8').digest()]
+        .map((byte) => (byte > 127 ? byte - 256 : byte));
     },
     getUuid: () => `123e4567-e89b-12d3-a456-42661417${String(uuidCount++).padStart(4, '0')}`,
   });
@@ -209,17 +244,13 @@ describe('exchange_session', () => {
       '',
       OWNER,
     ]);
-    const [url, options] = global.UrlFetchApp.fetch.mock.calls[0];
-    expect(url).toBe(
-      'https://oauth2.googleapis.com/tokeninfo?id_token=dummy-id-token',
-    );
-    expect(options).toEqual({ muteHttpExceptions: true });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('accepts the bare issuer and boolean email_verified', () => {
-    tokeninfo.payload.iss = 'accounts.google.com';
-    tokeninfo.payload.email_verified = true;
-    expect(exchange().session_token).toBeTruthy();
+    const token = makeIdToken({ iss: 'accounts.google.com', email_verified: true });
+    expect(exchange(token).session_token).toBeTruthy();
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('lets owner sessions from several devices coexist', () => {
@@ -242,62 +273,253 @@ describe('exchange_session', () => {
     ['missing id token', () => get({ action: 'exchange_session' }), 401, 'missing id token'],
     ['missing client id', () => {
       delete props.GOOGLE_OAUTH_CLIENT_ID;
-      return get({ action: 'exchange_session', id_token: 'x' });
+      return get({ action: 'exchange_session', id_token: makeIdToken() });
     }, 401, 'missing GOOGLE_OAUTH_CLIENT_ID'],
-    ['tokeninfo rejects', () => {
-      tokeninfo.code = 400;
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'token verification failed'],
-    ['bad issuer', () => {
-      tokeninfo.payload.iss = 'https://example.com';
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'invalid iss'],
-    ['bad audience', () => {
-      tokeninfo.payload.aud = 'other-client';
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'invalid aud'],
-    ['expired token', () => {
-      tokeninfo.payload.exp = Math.floor(TIME / 1000);
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'token expired'],
-    ['missing exp', () => {
-      delete tokeninfo.payload.exp;
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'token expired'],
-    ['non-numeric exp', () => {
-      tokeninfo.payload.exp = 'not-a-number';
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'token expired'],
-    ['unverified email', () => {
-      tokeninfo.payload.email_verified = false;
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'email not verified'],
-    ['missing email', () => {
-      delete tokeninfo.payload.email;
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'missing email'],
-    ['forbidden email', () => {
-      tokeninfo.payload.email = 'stranger@example.com';
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 403, 'forbidden email'],
+    ['malformed token', () => get({
+      action: 'exchange_session', id_token: 'not-a-jwt',
+    }), 401, 'token verification failed'],
+    ['bad issuer', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ iss: 'https://example.com' }),
+    }), 401, 'invalid iss'],
+    ['bad audience', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ aud: 'other-client' }),
+    }), 401, 'invalid aud'],
+    ['expired token', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ exp: Math.floor(TIME / 1000) - 3600 }),
+    }), 401, 'token expired'],
+    ['missing exp', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ exp: undefined }),
+    }), 401, 'token expired'],
+    ['non-numeric exp', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ exp: 'not-a-number' }),
+    }), 401, 'token expired'],
+    ['unverified email', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ email_verified: false }),
+    }), 401, 'email not verified'],
+    ['missing email', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ email: undefined }),
+    }), 401, 'missing email'],
+    ['forbidden email', () => get({
+      action: 'exchange_session',
+      id_token: makeIdToken({ email: 'stranger@example.com' }),
+    }), 403, 'forbidden email'],
     ['allowlist unset', () => {
       delete props.AVAILABLE_GMAILS;
-      return get({ action: 'exchange_session', id_token: 'x' });
+      return get({ action: 'exchange_session', id_token: makeIdToken() });
     }, 403, 'forbidden email'],
-    ['fetch throws an error', () => {
-      tokeninfo.throwValue = new Error('network down');
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'network down'],
-    ['fetch throws a non-error', () => {
-      tokeninfo.throwValue = {};
-      return get({ action: 'exchange_session', id_token: 'x' });
-    }, 401, 'unauthorized'],
+    ['JWKS fetch throws an error', () => {
+      delete props.GOOGLE_JWKS_JSON;
+      jwksFetch = { throwValue: new Error('network down') };
+      return get({
+        action: 'exchange_session',
+        id_token: makeIdToken({}, { kid: 'unknown-key' }),
+      });
+    }, 401, 'token verification failed'],
+    ['JWKS fetch throws a non-error', () => {
+      delete props.GOOGLE_JWKS_JSON;
+      jwksFetch = { throwValue: {} };
+      return get({
+        action: 'exchange_session',
+        id_token: makeIdToken({}, { kid: 'unknown-key' }),
+      });
+    }, 401, 'token verification failed'],
     ['spreadsheet not set up', () => {
       delete props.SPREADSHEET_ID;
-      return get({ action: 'exchange_session', id_token: 'x' });
+      return get({ action: 'exchange_session', id_token: makeIdToken() });
     }, 401, 'not set up: SPREADSHEET_ID is missing'],
   ])('fails with %s', (_name, run, status, error) => {
     expect(run()).toEqual({ status, error });
+  });
+});
+
+
+describe('local JWT verification branches', () => {
+  const attempt = (idToken) => get({ action: 'exchange_session', id_token: idToken });
+  const failed = { status: 401, error: 'token verification failed' };
+  const now = Math.floor(TIME / 1000);
+
+  it('rejects non-string and wrongly-shaped tokens', () => {
+    expect(attempt(12345)).toEqual(failed);
+    expect(attempt('a.b')).toEqual(failed);
+    expect(attempt('a.b.c.d')).toEqual(failed);
+    const [, payload, signature] = makeIdToken().split('.');
+    // Header: invalid base64url, non-JSON, JSON null, JSON string.
+    expect(attempt(['!!!', payload, signature].join('.'))).toEqual(failed);
+    expect(attempt([base64Url('not json'), payload, signature].join('.'))).toEqual(failed);
+    expect(attempt([base64Url('null'), payload, signature].join('.'))).toEqual(failed);
+    expect(attempt([base64Url('"text"'), payload, signature].join('.'))).toEqual(failed);
+    // Payload undecodable, signature undecodable / wrong length / empty.
+    const [header] = makeIdToken().split('.');
+    expect(attempt([header, '!!!', signature].join('.'))).toEqual(failed);
+    expect(attempt([header, payload, '!!!'].join('.'))).toEqual(failed);
+    expect(attempt([header, payload, 'abcde'].join('.'))).toEqual(failed);
+    expect(attempt([header, payload, ''].join('.'))).toEqual(failed);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects a wrong alg and a missing or non-string kid', () => {
+    expect(attempt(makeIdToken({}, { alg: 'HS256' }))).toEqual(failed);
+    expect(attempt(makeIdToken({}, { kid: 123 }))).toEqual(failed);
+    expect(attempt(makeIdToken({}, { kid: '' }))).toEqual(failed);
+  });
+
+  it('checks nbf and iat, with clock-skew leeway', () => {
+    expect(attempt(makeIdToken({ nbf: 'soon' }))).toEqual(failed);
+    expect(attempt(makeIdToken({ nbf: now + 3600 }))).toEqual(failed);
+    expect(attempt(makeIdToken({ iat: 'then' }))).toEqual(failed);
+    expect(attempt(makeIdToken({ iat: now + 3600 }))).toEqual(failed);
+    // Within leeway on exp / nbf / iat, and nbf/iat absent, all pass.
+    expect(exchange(makeIdToken({
+      exp: now - 30, nbf: now + 30, iat: now + 120,
+    })).session_token).toBeTruthy();
+    expect(exchange(makeIdToken({ nbf: now - 10, iat: undefined })).session_token)
+      .toBeTruthy();
+    expect(attempt(makeIdToken({ email: 123 })))
+      .toEqual({ status: 401, error: 'missing email' });
+    expect(attempt(makeIdToken({ email: '' })))
+      .toEqual({ status: 401, error: 'missing email' });
+  });
+
+  it('rejects a tampered payload and a token signed by another key', () => {
+    const [header, , signature] = makeIdToken().split('.');
+    const forged = [header, base64Url({
+      iss: 'https://accounts.google.com',
+      aud: 'dummy-client-id',
+      exp: now + 3600,
+      email_verified: true,
+      email: OWNER,
+    }), signature].join('.');
+    expect(attempt(forged)).toEqual(failed);
+    const other = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const [h, p] = makeIdToken().split('.');
+    const otherSignature = sign(
+      'sha256', Buffer.from(h + '.' + p, 'utf8'), other.privateKey,
+    ).toString('base64url');
+    expect(attempt([h, p, otherSignature].join('.'))).toEqual(failed);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('fetches and caches the JWKS once for an unknown kid', () => {
+    delete props.GOOGLE_JWKS_JSON;
+    const fetched = JSON.stringify({ keys: [{ ...TEST_JWK, kid: 'rotated-key' }] });
+    jwksFetch = { code: 200, text: fetched };
+    const token = makeIdToken({}, { kid: 'rotated-key' });
+    expect(exchange(token).session_token).toBeTruthy();
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledWith(
+      'https://www.googleapis.com/oauth2/v3/certs',
+      { muteHttpExceptions: true },
+    );
+    expect(props.GOOGLE_JWKS_JSON).toBe(fetched);
+    expect(exchange(token).session_token).toBeTruthy();
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when the fetched JWKS lacks the kid or is unusable', () => {
+    const token = makeIdToken({}, { kid: 'unknown-key' });
+    delete props.GOOGLE_JWKS_JSON;
+    jwksFetch = { code: 503, text: '' };
+    expect(attempt(token)).toEqual(failed);
+    expect(props.GOOGLE_JWKS_JSON).toBeUndefined();
+    jwksFetch = { code: 200, text: '{"keys":[]}' };
+    expect(attempt(token)).toEqual(failed);
+    jwksFetch = { code: 200, text: 'not-json' };
+    expect(attempt(token)).toEqual(failed);
+    const otherKeys = JSON.stringify({ keys: [{ ...TEST_JWK, kid: 'other-key' }] });
+    jwksFetch = { code: 200, text: otherKeys };
+    expect(attempt(token)).toEqual(failed);
+    // The fetched JWKS is cached even though the kid was absent.
+    expect(props.GOOGLE_JWKS_JSON).toBe(otherKeys);
+  });
+
+  it('uses the embedded snapshot without fetching', () => {
+    delete props.GOOGLE_JWKS_JSON;
+    // A token naming an embedded Google kid but signed by the test
+    // key: the embedded key is found locally (no fetch) and the
+    // signature check rejects it.
+    const token = makeIdToken({}, {
+      kid: '943a3a5d7d919625a454e489b75c29adab57acba',
+    });
+    expect(attempt(token)).toEqual(failed);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('recovers from a corrupt or shapeless GOOGLE_JWKS_JSON via one fetch', () => {
+    const token = makeIdToken();
+    for (const corrupt of ['not-json', 'null', '{}', '{"keys":"nope"}']) {
+      props.GOOGLE_JWKS_JSON = corrupt;
+      jwksFetch = { code: 200, text: TEST_JWKS };
+      expect(exchange(token).session_token).toBeTruthy();
+      expect(props.GOOGLE_JWKS_JSON).toBe(TEST_JWKS);
+    }
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('ignores malformed JWKS entries and uses the valid key', () => {
+    const valid = { ...TEST_JWK };
+    const entries = [
+      null,
+      { ...valid, kid: 'ec-key', kty: 'EC' },
+      { ...valid, kid: 'enc-key', use: 'enc' },
+      { kty: 'RSA', kid: 'hs-key', alg: 'HS256', n: valid.n, e: valid.e },
+      { kty: 'RSA', kid: 123, n: valid.n, e: valid.e },
+      { kty: 'RSA', kid: '', n: valid.n, e: valid.e },
+      { kty: 'RSA', kid: 'bad-n-type', n: 123, e: valid.e },
+      { kty: 'RSA', kid: 'empty-n', n: '', e: valid.e },
+      { kty: 'RSA', kid: 'bad-e-type', n: valid.n, e: 123 },
+      { kty: 'RSA', kid: 'empty-e', n: valid.n, e: '' },
+      // use/alg omitted entirely is acceptable.
+      { kty: 'RSA', kid: 'bare-key', n: valid.n, e: valid.e },
+      valid,
+    ];
+    props.GOOGLE_JWKS_JSON = JSON.stringify({ keys: entries });
+    expect(exchange().session_token).toBeTruthy();
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects unusable signing keys and signatures', () => {
+    const token = makeIdToken();
+    const [header, payload] = token.split('.');
+    const withKey = (key, idToken = token) => {
+      props.GOOGLE_JWKS_JSON = JSON.stringify({
+        keys: [{ kty: 'RSA', alg: 'RS256', use: 'sig', kid: TEST_KID, ...key }],
+      });
+      return attempt(idToken);
+    };
+    // Modulus / exponent not base64url.
+    expect(withKey({ n: '!!!', e: TEST_JWK.e })).toEqual(failed);
+    expect(withKey({ n: TEST_JWK.n, e: '!!!' })).toEqual(failed);
+    // Signature length differs from the modulus length.
+    const shortSignature = [header, payload, Buffer.alloc(10, 1).toString('base64url')].join('.');
+    expect(withKey({ n: TEST_JWK.n, e: TEST_JWK.e }, shortSignature)).toEqual(failed);
+    // Zero modulus, zero exponent, signature value >= modulus.
+    expect(withKey(
+      { n: 'AA', e: 'AQAB' },
+      [header, payload, Buffer.from([1]).toString('base64url')].join('.'),
+    )).toEqual(failed);
+    expect(withKey({ n: TEST_JWK.n, e: 'AA' })).toEqual(failed);
+    expect(withKey(
+      { n: 'AQ', e: 'AQAB' },
+      [header, payload, Buffer.from([255]).toString('base64url')].join('.'),
+    )).toEqual(failed);
+    // Modulus too small to hold a PKCS#1 v1.5 SHA-256 block.
+    expect(withKey(
+      { n: Buffer.alloc(40, 255).toString('base64url'), e: 'AQAB' },
+      [header, payload, Buffer.alloc(40, 1).toString('base64url')].join('.'),
+    )).toEqual(failed);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('maps a non-Error failure during session issue to unauthorized', () => {
+    global.SpreadsheetApp.openById.mockImplementationOnce(() => { throw {}; });
+    expect(attempt(makeIdToken())).toEqual({ status: 401, error: 'unauthorized' });
   });
 });
 
@@ -909,8 +1131,7 @@ describe('private history places', () => {
   const install = (rows) => sheets.set('events', makeSheet([header.slice(), ...rows]));
   const signIn = (email = OWNER) => {
     props.PRESENCE_HISTORY_REGISTRATION_EMAIL = ` ${OWNER.toUpperCase()} `;
-    tokeninfo.payload.email = email;
-    return exchange().session_token;
+    return exchange(makeIdToken({ email })).session_token;
   };
 
   it('allows any owner session and active magic link to register places', () => {

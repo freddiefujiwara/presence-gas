@@ -134,7 +134,14 @@ properties are set in the project (values are never committed here):
 - `AVAILABLE_GMAILS` — comma-separated emails allowed to sign in
   (same property name and scheme as health-gas).
 - `GOOGLE_OAUTH_CLIENT_ID` — OAuth client ID used to verify Google
-  ID tokens via tokeninfo (same property name as health-gas).
+  ID tokens (same property name as health-gas). Verification is
+  local (RS256) against Google's public keys: the
+  `GOOGLE_JWKS_JSON` script property cache first, then an embedded
+  key snapshot, so sign-in spends no UrlFetch and keeps working
+  while the UrlFetch quota is exhausted. Only an unknown `kid`
+  (key rotation) fetches the current JWKS once and caches it in
+  `GOOGLE_JWKS_JSON`; if that fetch fails, verification fails
+  closed.
 - `PRESENCE_OWNER_EMAIL` — the wake-mail sender (From) shown in
   the approved draft: the owner account gmail-gas sends as. It
   is not passed to gmail-gas: anonymous execution gives gmail-gas
