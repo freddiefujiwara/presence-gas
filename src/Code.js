@@ -2381,8 +2381,11 @@ export function flushUrlFetchCount_() {
     }
   } catch (e) { /* metering only */ }
 }
+// Flush minimum is 1 (2026-12-28): with a minimum of 20, small
+// executions dropped their counts, so recorded totals could not
+// explain account-wide UrlFetch quota exhaustion (ai-gas #64).
 export function flushUrlFetchCountAtExit_() {
-  if (urlFetchPending_ < 20) {
+  if (urlFetchPending_ < 1) {
     // Drop small executions: no property read/write at exit (see
     // the under-counting note above).
     urlFetchPending_ = 0;
@@ -2407,7 +2410,7 @@ export function recordUrlFetch_(count) {
     }
     urlFetchPending_ += n;
     if (urlFetchPending_ >= 50 ||
-        (urlFetchPending_ >= 20 && now - urlFetchPendingSince_ >= 10000)) {
+        (urlFetchPending_ >= 1 && now - urlFetchPendingSince_ >= 10000)) {
       flushUrlFetchCount_();
     }
   } catch (e) { /* metering only */ }
